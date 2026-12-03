@@ -1490,13 +1490,13 @@ select.input {
 }
 
 @media (min-width: 900px) {
+  /* The iframe scrolls its own page (see applyQuoteIframeScale() in app.js),
+     so the pane itself never scrolls; overflow: hidden also clips the
+     unscaled layout box a CSS transform leaves behind. */
   .send-quote__preview {
     display: block;
     min-height: 0;
-    overflow-y: auto;
-    overflow-x: hidden;
-    -webkit-overflow-scrolling: touch;
-    overscroll-behavior: contain;
+    overflow: hidden;
   }
 }
 
@@ -1754,4 +1754,17 @@ input.cur-year {
 
 .numInputWrapper span.arrowDown:after {
   border-top-color: var(--color-brand);
+}
+
+/* Shown under the deal banner when the deal's quote deposit is already paid
+   (state.depositStatus, from hs-fetch?fetch=deposit). */
+.deposit-paid-notice {
+  margin-top: 0.5rem;
+  font-size: 0.875rem;
+  color: var(--color-gray-700);
+  background: #f0fdf4;
+  border: 1px solid #bbf7d0;
+  border-left: 4px solid var(--color-green-600);
+  border-radius: 0.75rem;
+  padding: 0.75rem 1rem;
 }

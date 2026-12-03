@@ -483,6 +483,21 @@ async function fetchContactsForDeal(dealId) {
   return Array.isArray(data.contacts) ? data.contacts : [];
 }
 
+// Whether the deal's quote deposit has already been paid. n8n checks the
+// deal's deposit_paid property and the deposit payment link's completed
+// purchase count, so it's right even before the next push records it.
+async function fetchDepositStatus(dealId) {
+  const url = `${HS_FETCH_URL}?fetch=deposit&search=${encodeURIComponent(dealId)}`;
+  const res = await fetch(url);
+  if (!res.ok) {
+    throw new Error("Could not check this deal's deposit.");
+  }
+  const text = await res.text();
+  if (!text) return null;
+  const data = JSON.parse(text);
+  return { paid: data.deposit_paid === true, amount: data.deposit_amount ?? null };
+}
+
 // While online, returning visitors are recognized by Google's own sign-in
 // session, not by anything this app stores: on boot, google.accounts.id
 // .prompt() attempts a silent sign-in (One Tap / auto-select) using that
@@ -1001,6 +1016,10 @@ const state = {
   contacts: [],
   contactsLoading: false,
   contactsError: null,
+  // { paid, amount } for the selected deal's quote deposit, from
+  // hs-fetch?fetch=deposit (see loadDepositStatusForDeal). null until known,
+  // and whenever no deal is selected.
+  depositStatus: null,
   selectedContactId: null,
   // editable ship-to address, prefilled from the selected contact
   // (applyContactToShipTo) but editable independent of it; sent with the
@@ -1321,6 +1340,7 @@ function signOut() {
   state.step = "deal-select";
   state.selectedDeal = null;
   state.dealIdNotFound = null;
+  state.depositStatus = null;
   state.contacts = [];
   state.contactsError = null;
   state.selectedContactId = null;
@@ -1415,6 +1435,21 @@ async function loadContactsForDeal(dealId) {
   }
 }
 
+// Best-effort, like loadContactsForDeal: a failed check just shows no notice.
+// The deal id guard drops a late answer for a deal the user already left.
+async function loadDepositStatusForDeal(dealId) {
+  state.depositStatus = null;
+  try {
+    const status = await fetchDepositStatus(dealId);
+    if (state.selectedDeal && state.selectedDeal.hs_object_id === dealId) {
+      state.depositStatus = status;
+      render();
+    }
+  } catch (e) {
+    console.warn("[deposit] status check failed:", e);
+  }
+}
+
 function selectContact(contactId) {
   state.selectedContactId = contactId;
   applyContactToShipTo(state.contacts.find((c) => c.hs_contact_id === contactId) || null);
@@ -1434,11 +1469,13 @@ function chooseDeal(deal) {
   state.step = "cpq";
   setDealIdInUrl(deal.hs_object_id);
   loadContactsForDeal(deal.hs_object_id);
+  loadDepositStatusForDeal(deal.hs_object_id);
   render();
 }
 
 function skipToPriceLookup() {
   state.selectedDeal = null;
+  state.depositStatus = null;
   state.pricebookOverride = null;
   state.dealMatchFailed = false;
   state.step = "cpq";
@@ -3033,11 +3070,21 @@ function dealBannerHtml() {
   const dealLink = state.selectedDeal.hs_object_id
     ? `<a href="${escapeHtml(HUBSPOT_DEAL_URL_BASE + state.selectedDeal.hs_object_id)}" target="_blank" rel="noopener noreferrer"><strong>${dealLabel}</strong></a>`
     : `<strong>${dealLabel}</strong>`;
+  const depositPaid = state.depositStatus && state.depositStatus.paid;
+  const depositAmount =
+    depositPaid && state.depositStatus.amount != null ? ` of ${currency.format(state.depositStatus.amount)}` : "";
+  const depositNoticeHtml = depositPaid
+    ? `<div class="deposit-paid-notice" role="status">
+        <strong>Deposit already paid.</strong> The customer has paid the deposit${depositAmount} on this deal.
+        Pushing a new quote keeps that payment: it won't create a new deposit link, and the quote will show the deposit as paid.
+      </div>`
+    : "";
   return `
     <div class="deal-banner">
       <span class="deal-banner__text">Configuring for deal: ${dealLink}${notice}</span>
       ${changeDealButton}
     </div>
+    ${depositNoticeHtml}
   `;
 }
 
@@ -3296,16 +3343,24 @@ function getOrCreateQuoteIframe() {
 // element down with a CSS transform to fit the pane's actual width — this
 // scales the rendered page visually (like a browser zoom-out) without
 // touching its content, so only vertical scrolling is ever needed.
+//
+// The iframe's height is set so that, once scaled, it exactly fills the
+// pane, and the iframe scrolls its own page. We can't read the cross-origin
+// page's real height, so letting the iframe do the scrolling is the only way
+// for scrolling to stop at the true end of the quote. (It used to be a fixed
+// 3000px tall inside a scrolling pane, which always left a long stretch of
+// empty gray below the quote, made worse because a CSS transform doesn't
+// shrink the layout box, so the pane scrolled the full unscaled 3000px.)
 const QUOTE_IFRAME_NATIVE_WIDTH = 1024;
-const QUOTE_IFRAME_NATIVE_HEIGHT = 3000;
 
 function applyQuoteIframeScale() {
   if (!quoteIframeEl) return;
   const containerWidth = quoteIframeContainerEl.clientWidth;
-  if (!containerWidth) return;
+  const containerHeight = quoteIframeContainerEl.clientHeight;
+  if (!containerWidth || !containerHeight) return;
   const scale = Math.min(1, containerWidth / QUOTE_IFRAME_NATIVE_WIDTH);
   quoteIframeEl.style.width = `${QUOTE_IFRAME_NATIVE_WIDTH}px`;
-  quoteIframeEl.style.height = `${QUOTE_IFRAME_NATIVE_HEIGHT}px`;
+  quoteIframeEl.style.height = `${containerHeight / scale}px`;
   quoteIframeEl.style.transform = `scale(${scale})`;
 }
 
