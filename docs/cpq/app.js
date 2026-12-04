@@ -2976,6 +2976,7 @@ function summarySectionHtml() {
               ${showCostColumn ? `<td class="totals-table__cost"></td>` : ""}
               <td>${currency.format(total)}</td>
             </tr>
+            ${paymentScheduleRowsHtml(total, showCostColumn)}
           </tbody>
         </table>
       </div>
@@ -3000,6 +3001,32 @@ function summarySectionHtml() {
       </div>
     </div>
   `;
+}
+
+// Payment schedule rows under the Total, in light grey. Same rule as the HubSpot
+// quote template (camo-quote-bold.html), keep the two in step:
+// Deposit: $1,000 or 10% of the total, whichever is lower, rounded to the nearest $50.
+// Payment 2: half of what's left after the deposit, waived if that's under $2,000.
+// Payment 3: the rest, so the three always add up to the total.
+function paymentScheduleRowsHtml(total, showCostColumn) {
+  const depositRounded = Math.round((total * 0.1) / 50) * 50;
+  const deposit = Math.min(depositRounded, 1000);
+  const remaining = total - deposit;
+  const payment2Waived = remaining < 2000;
+  const payment2 = payment2Waived ? 0 : Math.round((remaining / 2) * 100) / 100;
+  const payment3 = total - deposit - payment2;
+  const costCell = showCostColumn ? `<td class="totals-table__cost"></td>` : "";
+  const row = (label, value, extraClass = "") => `
+            <tr class="${classNames("totals-table__schedule", extraClass)}">
+              <th scope="row">${label}</th>
+              ${costCell}
+              <td>${value}</td>
+            </tr>`;
+  return [
+    row("Deposit", currency.format(deposit), "totals-table__schedule--first"),
+    row("Payment 2", payment2Waived ? "Waived" : currency.format(payment2)),
+    row("Payment 3", currency.format(payment3)),
+  ].join("");
 }
 
 // Always shown under the totals, from the summed max_discount of every line's

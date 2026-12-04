@@ -983,8 +983,11 @@ select.input {
   vertical-align: middle;
 }
 
+/* no line under the row before Total (Total has its own thick top border),
+   nor under the payment schedule rows after it */
 .totals-table tr:last-child > *,
-.totals-table tr:nth-last-child(2) > * {
+.totals-table tr:has(+ .totals-table__total) > *,
+.totals-table__schedule > * {
   border-bottom: none;
 }
 
@@ -1075,6 +1078,25 @@ select.input {
   font-weight: 700;
   font-size: 1rem;
   color: var(--color-gray-900);
+}
+
+/* Payment schedule under the Total, light grey and smaller; must stay in step
+   with paymentScheduleRowsHtml() in app.js */
+.totals-table__schedule th,
+.totals-table__schedule td {
+  padding-top: 0.1875rem;
+  padding-bottom: 0.1875rem;
+  font-weight: 400;
+  font-size: 0.8125rem;
+  color: var(--color-gray-400, #9ca3af);
+}
+
+.totals-table__schedule--first > * {
+  padding-top: 0.5rem;
+}
+
+.totals-table__schedule:last-child > * {
+  padding-bottom: 0.5rem;
 }
 
 .totals__code {
