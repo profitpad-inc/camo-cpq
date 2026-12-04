@@ -987,7 +987,7 @@ select.input {
    nor under the payment schedule rows after it */
 .totals-table tr:last-child > *,
 .totals-table tr:has(+ .totals-table__total) > *,
-.totals-table__schedule > * {
+.totals-table .totals-table__schedule > * {
   border-bottom: none;
 }
 
