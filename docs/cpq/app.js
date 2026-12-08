@@ -74,13 +74,8 @@ const PRICING_URL = "https://n8n.californiamobility.com/webhook/camo-cpq/pricing
 const HS_FETCH_URL = "https://n8n.californiamobility.com/webhook/camo-cpq/hs-fetch";
 const HUBSPOT_DEAL_URL_BASE = "https://app-na2.hubspot.com/contacts/4185119/record/0-3/";
 
-// From the OAuth 2.0 Client ID (type "Web application") created in the GCP
-// project's "APIs & Services > Credentials" page. Public value, safe to ship
-// client-side, it only identifies which app is requesting sign-in; it is not
-// a secret and does not grant access by itself. See HANDOFF.md for the full
-// GCP setup checklist and what n8n needs to verify on its end.
-// chris.becher@profitpad.com https://console.cloud.google.com/auth/clients?project=camobility 
-const GOOGLE_CLIENT_ID = "1062410601074-lkp9bo5oi2s893asvk0saa4bdsq4pshg.apps.googleusercontent.com";
+// GOOGLE_CLIENT_ID and the rest of the app-agnostic Google Sign-In code
+// live in ../globals/google-auth.js (window.CamoAuth), shared with forms/.
 
 // Client asked to hide the per-line-item Cost column for now (margin % stays
 // visible under "Show Margin", since hidden too, see SHOW_MARGIN_PCT); flip this back on if they want it restored.
@@ -498,82 +493,12 @@ async function fetchDepositStatus(dealId) {
   return { paid: data.deposit_paid === true, amount: data.deposit_amount ?? null };
 }
 
-// While online, returning visitors are recognized by Google's own sign-in
-// session, not by anything this app stores: on boot, google.accounts.id
-// .prompt() attempts a silent sign-in (One Tap / auto-select) using that
-// existing Google session, and if it succeeds we get a fresh ID token
-// without the user clicking anything. If there's no active Google session
-// (or the user dismissed it before), the explicit "Sign in with Google"
-// button renders instead. See renderGoogleButton() and initGoogleAuth()
-// below.
-//
-// That path needs a live network round-trip to Google, though, so it can't
-// work offline. The last successfully-verified token is kept in localStorage
-// purely so an offline returning visitor isn't stranded on the sign-in
-// screen (see boot section): if the app boots offline and finds one, it's
-// replayed straight into authenticateWithGoogle() without going through
-// Google at all. That fetch then fails over the network (there's no
-// connection to n8n either) and the service worker's cache fallback serves
-// the last successful pricing response instead, exactly like it always has
-// for offline visits, see service-worker.js. Because that path never
-// actually reaches n8n, it doesn't matter that the replayed token may have
-// since expired; it's only there so the fetch has *a* header to send.
-// Whenever the app is online, this stored value is never trusted on its
-// own, initGoogleAuth() always re-verifies a fresh token with n8n instead.
-const GOOGLE_SESSION_STORAGE_KEY = "cpq-google-last-session";
-
-function loadStoredGoogleSession() {
-  try {
-    const raw = localStorage.getItem(GOOGLE_SESSION_STORAGE_KEY);
-    return raw ? JSON.parse(raw) : null;
-  } catch {
-    return null;
-  }
-}
-
-function storeGoogleSession(idToken, email, name) {
-  try {
-    localStorage.setItem(GOOGLE_SESSION_STORAGE_KEY, JSON.stringify({ idToken, email, name }));
-  } catch {
-    // localStorage unavailable (private browsing, quota, etc.); sign-in
-    // still works, offline replay just won't be available on this device.
-  }
-}
-
-function clearStoredGoogleSession() {
-  try {
-    localStorage.removeItem(GOOGLE_SESSION_STORAGE_KEY);
-  } catch {
-    // ignore
-  }
-}
-
-// Decodes the ID token's payload for display only (name/email shown in the
-// header). This is NOT verification, it's just reading a JWT's own claims
-// client-side; the token's signature is verified server-side by n8n before
-// any pricing data is served.
-function decodeIdTokenPayload(idToken) {
-  try {
-    const payload = idToken.split(".")[1];
-    return JSON.parse(atob(payload.replace(/-/g, "+").replace(/_/g, "/")));
-  } catch {
-    return null;
-  }
-}
-
-// state.userName is a single display string (Google's "name" claim, or
-// "Local dev" on the dev bypass); the update-hs push wants first/last
-// separately, so split on the first space rather than storing both shapes.
-function splitFullName(fullName) {
-  const trimmed = (fullName || "").trim();
-  if (!trimmed) return { firstName: "", lastName: "" };
-  const spaceIndex = trimmed.indexOf(" ");
-  if (spaceIndex === -1) return { firstName: trimmed, lastName: "" };
-  return {
-    firstName: trimmed.slice(0, spaceIndex),
-    lastName: trimmed.slice(spaceIndex + 1),
-  };
-}
+// The last successfully-verified Google ID token, kept so an offline
+// returning visitor isn't stranded on the sign-in screen (see boot section).
+// Store logic and the full explanation of why it exists live in
+// createSessionStore() in ../globals/google-auth.js. The key is unchanged
+// from before that move, so existing sessions carry over.
+const googleSession = CamoAuth.createSessionStore("cpq-google-last-session");
 
 // The endpoint returns raw sheet-shaped rows (snake_case, comma-joined SKU
 // lists, split customer/manufacturer descriptions). Normalize once here so
@@ -1242,17 +1167,17 @@ function quoteFigures(taxRate) {
 
 // --- actions ---
 // `isStoredSessionReplay` is true only when this call came from replaying
-// the localStorage-cached token on boot (see GOOGLE_SESSION_STORAGE_KEY
-// above), not from an explicit Google button click. A 401 on that path is
+// the localStorage-cached token on boot (see googleSession above and
+// createSessionStore in ../globals/google-auth.js), not from an explicit Google button click. A 401 on that path is
 // almost always just the cached token's normal ~1hr expiry, not a genuinely
 // unauthorized account, since an unauthorized account would never have been
 // able to store a session in the first place, so instead of showing an
 // "isn't authorized" error and waiting on a click, just reload straight into
 // a clean sign-in screen, the same effect as the manual refresh a visitor
-// would otherwise reach for. clearStoredGoogleSession() below already runs
+// would otherwise reach for. googleSession.clear() below already runs
 // before the reload, so the next boot has no stored session to replay and
 // won't loop, it lands on the plain "Sign in with Google" button — where
-// initGoogleAuth()'s silent one-tap prompt (see below) then gets a fresh
+// CamoAuth.boot()'s silent one-tap prompt (see ../globals/google-auth.js) then gets a fresh
 // token without the visitor needing to click it, as long as their browser's
 // own Google session is still alive. That's also why disableAutoSelect()
 // (which tells Google to stop silently offering this account) only runs for
@@ -1280,20 +1205,20 @@ async function authenticateWithGoogle(idToken, isStoredSessionReplay = false) {
     // reads one; re-run whenever the contact or the pricebook dropdown changes.
     applyActivePricebook();
     state.authed = true;
-    const claims = decodeIdTokenPayload(idToken);
+    const claims = CamoAuth.decodeIdTokenPayload(idToken);
     state.userEmail = claims?.email || null;
     state.userName = claims?.name || null;
-    storeGoogleSession(idToken, state.userEmail, state.userName);
+    googleSession.store(idToken, state.userEmail, state.userName);
     resolveInitialStep();
   } catch (e) {
     if (e.code === "unauthorized") {
       // Don't let a rejected/expired account keep unlocking offline replay.
-      clearStoredGoogleSession();
+      googleSession.clear();
       if (!isStoredSessionReplay) {
         // A freshly chosen account was genuinely rejected (not just an
         // expired stored-session replay, see comment above authenticateWithGoogle);
         // don't leave Google auto-selecting that same account on the next visit.
-        window.google?.accounts?.id?.disableAutoSelect();
+        CamoAuth.disableAutoSelect();
       }
     }
     if (e.code === "unauthorized" && isStoredSessionReplay) {
@@ -1321,8 +1246,8 @@ function signOut() {
     window.location.reload();
     return;
   }
-  window.google?.accounts?.id?.disableAutoSelect();
-  clearStoredGoogleSession();
+  CamoAuth.disableAutoSelect();
+  googleSession.clear();
   state.authed = false;
   state.userEmail = null;
   state.userName = null;
@@ -1954,8 +1879,8 @@ async function handlePushToHubspot() {
         hs_deal_id: state.selectedDeal ? state.selectedDeal.hs_object_id : null,
         deal_name: state.selectedDeal ? state.selectedDeal.dealname : null,
         deal_product: state.selectedDeal ? state.selectedDeal.product : null,
-        rep_first_name: splitFullName(state.userName).firstName || null,
-        rep_last_name: splitFullName(state.userName).lastName || null,
+        rep_first_name: CamoAuth.splitFullName(state.userName).firstName || null,
+        rep_last_name: CamoAuth.splitFullName(state.userName).lastName || null,
         rep_email: state.userEmail || null,
         products,
         subtotal,
@@ -3452,19 +3377,10 @@ function autoGrowCommentTextarea() {
 // than accepting an HTML string, so it can't be part of appHtml() like
 // everything else; render it into the placeholder loginSectionHtml() left
 // behind, after every re-render, same pattern as renderQuoteEmailModal().
+// Button options live in CamoAuth.renderButton (../globals/google-auth.js),
+// which no-ops until Google Identity Services is ready.
 function renderGoogleButton() {
-  const container = document.getElementById("google-signin-button");
-  if (!container || !window.google?.accounts?.id) return;
-  window.google.accounts.id.renderButton(container, {
-    type: "standard",
-    theme: "outline",
-    size: "large",
-    width: 300,
-    // "pill" is the roundest corner option Google's button supports; it's
-    // rendered inside a cross-origin iframe, so its CSS isn't ours to
-    // override otherwise.
-    shape: "pill",
-  });
+  CamoAuth.renderButton(document.getElementById("google-signin-button"));
 }
 
 // The native <input type="date"> couldn't be restyled (it's browser/OS
@@ -3824,149 +3740,54 @@ window.addEventListener("offline", () => {
 });
 
 // --- re-check auth when the app is resumed, not just freshly loaded ---
-// Closing a tab and reopening one to the same URL is a fresh navigation,
-// the boot logic below runs again from scratch, no issue there. But
-// switching away and back, minimizing/restoring the window, or backgrounding
+// Switching away and back, minimizing/restoring the window, or backgrounding
 // and foregrounding an installed PWA (this app's manifest.json enables
-// "Add to Home Screen") often doesn't reload the page at all — the browser
-// (or OS, for a PWA) just suspends and later resumes the exact same JS
-// execution, so none of the one-time boot code at the bottom of this file
-// runs again. That includes the products-sheet fetch that doubles as this
-// session's live auth check (see fetchProductsSheet above), so a revoked
-// account wouldn't be caught again until an actual reload happened, even
-// while online the whole time.
-// `visibilitychange` covers the ordinary "tab/window/app came back into
-// view" case; `pageshow` with `persisted: true` additionally covers a
-// same-page restore from the browser's back/forward cache specifically,
-// which doesn't always fire visibilitychange in every browser. Either one
-// just re-runs the products check, not a full re-authentication, so it
-// doesn't touch anything else about the current session (selected
-// product/add-ons/deal, in-progress quote, etc. are left exactly as they were).
-let revalidatingAuthOnResume = false;
-
-async function revalidateAuthOnResume() {
-  if (!state.authed || state.devBypass) return;
-  if (!state.isOnline) return;
-  if (revalidatingAuthOnResume) return;
-
-  const storedGoogleSession = loadStoredGoogleSession();
-  if (!storedGoogleSession) return;
-
-  revalidatingAuthOnResume = true;
-  try {
-    await fetchProductsSheet(storedGoogleSession.idToken);
-  } catch (e) {
-    if (e.code === "unauthorized") {
-      // Same handling as a rejected stored-session replay on boot (see
-      // authenticateWithGoogle): clear the stored token and reload straight
-      // into a clean sign-in screen rather than leaving a scary error
-      // sitting over whatever was on screen. This can interrupt an
-      // in-progress quote, but continuing to let a revoked account keep
-      // using pricing data isn't the safer failure mode here. Deliberately
-      // NOT disableAutoSelect() here, same reasoning as authenticateWithGoogle:
-      // this is almost always just the token's normal ~1hr expiry, not a
-      // genuinely revoked account, and disabling auto-select would block the
-      // silent one-tap re-sign-in that's about to run on the reload.
-      clearStoredGoogleSession();
-      window.location.reload();
-    }
-    // Any other failure (a network hiccup despite navigator.onLine, a
-    // transient 5xx, etc.) isn't worth interrupting an already-working
-    // session over; just leave things as they are.
-  } finally {
-    revalidatingAuthOnResume = false;
-  }
-}
-
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "visible") revalidateAuthOnResume();
-});
-window.addEventListener("pageshow", (e) => {
-  if (e.persisted) revalidateAuthOnResume();
+// "Add to Home Screen") often resumes the same JS execution without
+// reloading, so the products-sheet fetch that doubles as this session's live
+// auth check (see fetchProductsSheet above) would otherwise never run again.
+// CamoAuth.watchResume (../globals/google-auth.js, full explanation there)
+// re-runs just that products check on visibilitychange/pageshow, not a full
+// re-authentication, so the selected product/add-ons/deal and in-progress
+// quote are left exactly as they were. A 401/403 clears the stored session
+// and reloads into a clean sign-in screen, deliberately without
+// disableAutoSelect(), same reasoning as authenticateWithGoogle above.
+// Skipped for the local dev bypass, which has no real token to re-check.
+CamoAuth.watchResume({
+  isActive: () => state.authed && !state.devBypass && state.isOnline,
+  sessionStore: googleSession,
+  check: (idToken) => fetchProductsSheet(idToken),
 });
 
 // --- boot ---
 render();
 
-// Called once the Google Identity Services script (loaded async in
-// index.html) is confirmed ready, see the load/error listeners on that
-// script tag below, which is what actually invokes this. Always sets Google
-// up to handle an explicit button click; when `attemptSilentSignIn` is true
-// (there was no stored session to replay, see bootGoogleAuth below) it also
-// fires a one-tap silent sign-in attempt off Google's own browser session,
-// so a returning visitor whose stored token has expired gets a fresh one
-// without clicking anything, as long as they're still signed into Google in
-// this browser. `auto_select: true` is what makes that silent when exactly
-// one Google session is available; without it, one-tap still shows a small
-// (still clickless-if-ignored, but visible) account chooser instead of
-// firing the callback outright.
-function initGoogleAuth(attemptSilentSignIn) {
-  if (!window.google?.accounts?.id) {
-    // Script didn't load (blocked, offline, etc). There's no local fallback,
-    // Google has to do the actual signing in, so just surface it instead of
-    // leaving an unexplained empty button container.
-    state.authError = "Could not load Google Sign-In. Check your connection and reload.";
-    render();
-    return;
-  }
-  google.accounts.id.initialize({
-    client_id: GOOGLE_CLIENT_ID,
-    callback: (response) => authenticateWithGoogle(response.credential),
-    auto_select: true,
-  });
-  if (attemptSilentSignIn) {
-    google.accounts.id.prompt();
-  }
-  render();
-}
-
+// The shared boot logic (stored-session replay first, Google Identity
+// Services initialized in parallel off the #google-identity-script tag's own
+// load/error event, one-tap only when there was nothing to replay) lives in
+// CamoAuth.boot, see ../globals/google-auth.js for the full explanation.
 function bootGoogleAuth() {
-  const storedGoogleSession = loadStoredGoogleSession();
-
-  if (storedGoogleSession) {
-    // Skip Google's own sign-in flow (and its silent-sign-in prompt) entirely
-    // on a returning visit: replay the last verified ID token straight into
-    // authenticateWithGoogle() instead. While online, that token still gets
-    // fully re-verified by n8n on this call (see authenticateWithGoogle); an
-    // expired/rejected token just falls back to the explicit Google button
-    // below, same as a first-time visitor. While offline, there's no reaching
-    // n8n either, so the service worker's cache fallback serves the last
-    // successful pricing response, exactly like it always has for offline
-    // visits, see GOOGLE_SESSION_STORAGE_KEY above.
-    state.checkingGoogleSession = true;
-    render();
-    authenticateWithGoogle(storedGoogleSession.idToken, true);
-  }
-
-  // Only attempt the silent one-tap sign-in when there's no stored token to
-  // replay instead; if the replay above succeeds, one-tap would just be a
-  // redundant round-trip, and if it's still in flight, a second concurrent
-  // sign-in call would be wasted work at best.
-  const attemptSilentSignIn = !storedGoogleSession;
-
-  // Google Identity Services is still initialized in parallel (not only when
-  // there's no stored session) so the explicit "Sign in with Google" button
-  // is ready to use immediately if the stored-token replay above fails.
-  if (window.google?.accounts?.id) {
-    // Already loaded and executed by the time this line runs (e.g. cached,
-    // or this synchronous script happened to run after the async one).
-    initGoogleAuth(attemptSilentSignIn);
-  } else {
-    // Deliberately NOT window's `load` event here — that waits for every
-    // resource on the page, including the header/favicon images pulled from
-    // HubSpot's CDN, which was adding multiple seconds before the sign-in
-    // button ever had a chance to appear. Waiting on this one script tag's
-    // own load/error event gets the button up as soon as Google's script
-    // itself is actually ready, nothing else on the page should hold it back.
-    const script = document.getElementById("google-identity-script");
-    if (script) {
-      script.addEventListener("load", () => initGoogleAuth(attemptSilentSignIn), { once: true });
-      script.addEventListener("error", () => initGoogleAuth(attemptSilentSignIn), { once: true });
-    } else {
-      // Shouldn't happen (the tag lives in index.html), but don't hang forever.
-      window.addEventListener("load", () => initGoogleAuth(attemptSilentSignIn));
-    }
-  }
+  CamoAuth.boot({
+    sessionStore: googleSession,
+    onCredential: (idToken, isStoredSessionReplay) => {
+      if (isStoredSessionReplay) {
+        // Returning visit: replay the last verified ID token straight into
+        // authenticateWithGoogle(), showing the "Signing you in" spinner
+        // instead of the button while it's in flight. Online, n8n fully
+        // re-verifies it; offline, the service worker's cache fallback serves
+        // the last successful pricing response.
+        state.checkingGoogleSession = true;
+        render();
+      }
+      authenticateWithGoogle(idToken, isStoredSessionReplay);
+    },
+    onLoadError: (message) => {
+      state.authError = message;
+      render();
+    },
+    // Re-render once Google is initialized so renderGoogleButton() can draw
+    // the button into its placeholder.
+    onReady: () => render(),
+  });
 }
 
 // See "local dev auth bypass" above: on a candidate host, try the local dev

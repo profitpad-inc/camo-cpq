@@ -6,6 +6,8 @@ Ignore the .archive folder altogether.
 
 Camo CPQ is a small configure-price-quote tool. A user picks one or more products (stairlifts, all the same brand), each with its own compatible add-ons, sees a live price/tax/discount/margin summary, and can push the resulting quote to HubSpot. It is a static, no-build, vanilla JavaScript single-page app, there is no backend server or database.
 
+The same site also hosts the **install and service completion forms** at `/forms` (added 2026-12-08, see "Completion forms (/forms)" near the end). The two apps share the Google sign-in code in `docs/globals/google-auth.js`.
+
 ## How the app works, end to end
 
 1. On load, the app shows a "Sign in with Google" button and fetches nothing until the visitor signs in.
@@ -246,7 +248,9 @@ Everything lives under one `docs/` root (the folder GitHub Pages publishes), ser
 | `docs/CNAME` | Custom domain for GitHub Pages (`sales.californiamobility.com`) |
 | `docs/.nojekyll` | Tells GitHub Pages to serve the folder as-is, with no Jekyll processing |
 | `docs/cpq/index.html` | Page shell, loads `app.js` and the Google Identity Services script, the actual app |
-| `docs/cpq/app.js` | Everything: Google sign-in, pricing fetch + normalization, rendering, the HubSpot push |
+| `docs/cpq/app.js` | Everything CPQ: sign-in wiring (the shared part lives in `globals/google-auth.js`), pricing fetch + normalization, rendering, the HubSpot push |
+| `docs/globals/google-auth.js` | Shared Google sign-in (`window.CamoAuth`), used by both `cpq/` and `forms/`. See "Shared sign-in module" below |
+| `docs/forms/**` | The completion forms app, see "Completion forms (/forms)" |
 | `docs/cpq/styles.css` | Hand-written CSS, app-specific, no build step, no framework |
 | `docs/cpq/vendor/flatpickr.min.js`, `flatpickr.min.css` | Vendored (not CDN-linked) copy of Flatpickr v4.6.13, MIT licensed, pinned/downloaded once rather than fetched at runtime so it still works offline like everything else here; drives the expiration date field's calendar dropdown, see below |
 | `docs/service-worker.js` | PWA offline caching; deliberately lives one directory *above* `cpq/`, not inside it, see "Service worker scope" below |
@@ -274,6 +278,8 @@ An earlier version of this worked around that by hardcoding the absolute path `/
 
 `CACHE_NAME` was bumped (`cpq-v2-cache-v5` → `cpq-v2-cache-v6`) alongside this move so returning visitors' browsers install the new precache list under the new scope rather than continuing to serve out of the old one.
 
+2026-12-08 (`cpq-v2-cache-v7`): `./globals/google-auth.js` was added to `PRECACHE_URLS` (the CPQ can't sign in offline without it); the navigate fallback to `./cpq/index.html` now only applies to URLs whose path includes `/cpq`, so an offline visit to `/forms` fails instead of showing the CPQ; and requests to `/webhook/camo-forms/` are left entirely to the network and never cached, since the forms are online-only and those responses hold customer details. The forms pages themselves still get cached as ordinary GETs, which is harmless.
+
 `service-worker.js`'s `PRECACHE_URLS` now points at `../../globals/global.css` (was the old absolute `https://static.californiamobility.com/global.css`, a host that no longer factors into this setup), matching the relative-path scheme used everywhere else under `docs/`.
 
 ## Google sign-in
@@ -287,6 +293,18 @@ The password gate (`?p=<password>`, checked server-side by n8n) has been replace
 - On sign-in, Google calls back with a signed ID token (a JWT). `app.js` sends it as `Authorization: Bearer <idToken>` on each of the three pricing sheet requests (`fetchPricingData` in `app.js`), instead of the old `?p=` query param.
 - A 401/403 from any of the three calls means "this Google account isn't authorized," shown inline, same as a wrong password before. `app.js` never decides this itself, it only reacts to what n8n returns.
 - The token payload is decoded client-side purely for display (`decodeIdTokenPayload`). The signed-in account is shown via an avatar button in the site header (`headerUserMenuHtml`/`renderHeaderUserMenu` in `app.js`, rendered into the static `#header-user-menu` placeholder in `index.html`, outside `#app`, same pattern as the Google Sign-In button), showing the account's initials; clicking it opens a small panel with the full email and a "Sign out" button. This is not verification, reading a JWT's own claims proves nothing about its authenticity; n8n verifying the signature is what actually matters.
+
+### Shared sign-in module
+
+Since 2026-12-08 the app-agnostic parts of sign-in live in `docs/globals/google-auth.js` (a classic script exposing `window.CamoAuth`, loaded before `app.js` in both `cpq/index.html` and `forms/index.html`). Function names mentioned elsewhere in this section (`renderGoogleButton`, `bootGoogleAuth`, `revalidateAuthOnResume`, stored-session helpers) are now thin CPQ wrappers around it; behavior is unchanged. API:
+
+- `GOOGLE_CLIENT_ID`, `decodeIdTokenPayload(idToken)`, `splitFullName(name)`
+- `createSessionStore(key)` returns `{ load, store(idToken, email, name), clear }`. Each app has its own key (`cpq-google-last-session`, `forms-google-last-session`), so a rejection in one app never signs the user out of the other.
+- `boot({ sessionStore, onCredential(idToken, isReplay), onLoadError(message), onReady() })`: replays a stored session first; one-tap (`prompt()`) only when there is none.
+- `renderButton(containerEl)`, `disableAutoSelect()`
+- `watchResume({ isActive, sessionStore, check })`: on `visibilitychange` / `pageshow`, runs `check(idToken)`; a rejection with `e.code === "unauthorized"` clears the session and reloads.
+
+The CPQ keeps its own `authenticateWithGoogle`, dev bypass and `signOut`. The forms app has no dev bypass.
 
 ### Returning visitors, online or offline
 
@@ -429,3 +447,72 @@ Google Identity Services is registered against specific origins (see "What's nee
 2. `dev-auth.local.js` is gitignored, never committed, so the password never ships in source anyone could view on the live site.
 3. This only ever activates when the page's own hostname is `localhost`/`127.0.0.1`/a private LAN address (`isLocalDevHost()`), which production never is, and only when `dev-auth.local.js` is actually present. A yellow banner appears whenever it's active, and it's logged to the console.
 4. Anyone else on the same wifi who found the file's URL while the dev server is running could read the password too. Fine for a trusted home/office network during dev, not a substitute for real auth anywhere else.
+
+## Completion forms (/forms)
+
+**Status (2026-12-08): built, not yet tested end to end in a browser. HubSpot writes are held on purpose: nothing is written back to HubSpot and no email is sent.** Reads from HubSpot (search and prefill) are live. The fields are placeholders until California Mobility sends their real install and service forms.
+
+Served at `https://sales.californiamobility.com/forms/`. Online only (no offline support, per the proposal).
+
+### Flow
+
+1. **Sign in** with Google (hard gate, same as the CPQ). The first `lookup?fetch=ping` call is the auth check. A 401/403 mid-session (expired token) keeps the form state and shows an inline re-sign-in card.
+2. **Pick a record.** `?type=deal&id=<id>` or `?type=ticket&id=<id>` loads it directly; this is the link to put on the HubSpot record, e.g. `https://sales.californiamobility.com/forms/?type=deal&id=123`. Without params: a Deal/Ticket toggle and a debounced search. A deal opens **Install Completed**, a ticket opens **Service Completed** (`FORM_FOR_RECORD_TYPE` in `app.js`).
+3. **Fill in.** Fields prefill from the record, its first associated contact and company, `$today` and `$user`; all editable. Required fields are checked before review. Work in progress is saved to `localStorage` per record (`forms-draft:<type>:<id>`) and cleared after submit.
+4. **Notes.** Typed notes, plus a mic button (`MediaRecorder`, webm/opus with mp4 fallback for iOS Safari, capped at 10 minutes). On stop the audio goes to `transcribe`; the AI summary and transcript show under the notes. Re-record and delete are supported.
+5. **Review and sign.** Read-only preview, signature canvas (pointer events, own code, no library), printed customer name and email, and an optional "Email a copy to the customer" checkbox.
+6. **Confirm.** Builds the PDF in the browser with pdf-lib (US Letter, Helvetica, signature image, signer name, signed date/time with time zone, completed by), **downloads it first**, then POSTs it to `submit`. The done screen shows the dry-run notice, the files and the HubSpot note that would have been written.
+
+### Files
+
+| File | Purpose |
+|---|---|
+| `docs/forms/index.html` | Shell. Links `../globals/global.css`, then `../cpq/styles.css` (reused for the header, cards, inputs and buttons), then `./styles.css`. Loads GIS, `../globals/google-auth.js`, `vendor/pdf-lib.min.js`, `fields.js`, `app.js` |
+| `docs/forms/fields.js` | `window.FORM_DEFS`, the only file to edit when the real forms arrive |
+| `docs/forms/app.js` | Flow, API calls, voice notes, signature pad, PDF, submit. Same pattern as the CPQ: one `state`, full `render()`, `data-action` delegation, focus restore |
+| `docs/forms/styles.css` | Forms-only styles |
+| `docs/forms/vendor/pdf-lib.min.js` | pdf-lib 1.17.1, MIT, vendored |
+
+Note the dependency on `../cpq/styles.css`: a CPQ style change can change the forms too.
+
+### `fields.js` format
+
+`FORM_DEFS.install` / `FORM_DEFS.service` = `{ title, recordType: "deal"|"ticket", sections: [{ title, fields: [...] }] }`. A field is `{ key, label, type, options, required, prefill, half }`:
+
+- `type`: `text`, `textarea`, `date`, `select`, `checklist`, `tel`, `email`.
+- `options`: for `select` and `checklist`.
+- `prefill`: `"record.<prop>"`, `"contact.<prop>"`, `"company.<prop>"`, `"$today"`, `"$user"`, or an array of those joined with a space (e.g. first and last name). A HubSpot property used here must also be requested in the lookup workflow's `build_record` node.
+- `half`: half width at 640px and up.
+
+### n8n workflows (camo instance, all published 2026-12-08)
+
+All three start with the same `google_auth` Code node as `fetch pricing data` (JWKS + RS256, `aud`/`iss`/`exp`, email allowlist) and answer 401 with `{ error: { message } }` when it fails (403 cases also come back as 401). **Each has its own `ALLOWED_EMAILS` list, seeded with the CPQ list; keep the three in step and add the installers and techs.** CORS allows `https://sales.californiamobility.com` and `http://localhost:4173`. Each ends with the usual `record_tasks` usage ping. Successful executions are not saved (`saveDataSuccessExecution: none`) because they carry customer details.
+
+| Workflow | ID | Endpoint |
+|---|---|---|
+| camo forms lookup | `Xqyw4c7ftYQqgdyP` | `GET /webhook/camo-forms/lookup` |
+| camo forms transcribe | `RxOfppMzFBLgwZct` | `POST /webhook/camo-forms/transcribe` |
+| camo forms submit | `UNjKWgeycqMUpx5g` | `POST /webhook/camo-forms/submit` |
+
+Contracts:
+
+- `lookup?fetch=ping` returns `{ ok, email }`.
+- `lookup?fetch=search&type=deal|ticket&search=<term>` returns `{ results: [{ id, name, subtitle }] }` (deal name or ticket subject `CONTAINS_TOKEN`, plus an id match for an all-digit term; 20 max).
+- `lookup?fetch=record&type=deal|ticket&id=<id>` returns `{ record: { id, type, properties } | null, contact, company }` (first associated contact and company; contact zip prefers the custom `leadin_zip_code_...` property like the CPQ).
+- `transcribe`: multipart `audio` (+ `form_type`), returns `{ transcript, summary }`. Uses Gemini (`models/gemini-flash-latest`) via the **`profitpad gemini`** credential.
+- `submit`: multipart `pdf`, optional `audio`, and `payload` (JSON: form_type, form_title, record_type, record_id, record_name, contact_id, fields, notes, voice_summary, voice_transcript, has_recording, signer_name, signed_at, signed_at_display, tech_name, tech_email, email_customer, customer_email, pdf_file_name). Returns `{ dry_run, note_preview, files, would_email }`. The note's "Completed by" email comes from the verified token, not the payload.
+
+### Turning HubSpot writes on
+
+In `camo forms submit`: enable `hs_upload_pdf`, `hs_upload_recording`, `hs_create_note` and `send_customer_email`, and set `WRITES_ENABLED = true` in the `prepare` node (it gates the email branch and the `dry_run` flag). A sticky note on the canvas says the same. Before doing that, check:
+
+- **Note association type ids** (`214` note to deal, `228` note to ticket in `prepare`): unverified against this portal.
+- **App token scopes**: the `hs_camo-n8n` private app needs files and tickets access; unverified.
+- **Customer email sender**: `send_customer_email` uses the `chris_gmail` SMTP credential with a placeholder from address. Needs California Mobility's own sender.
+- **Gemini key**: `profitpad gemini` is ProfitPad's key, not California Mobility's. The proposal bills transcription to the client, so they may need their own key before go-live.
+
+### Not done yet
+
+- Browser test end to end (sign in, search a deal and a ticket, prefill, voice note, sign, PDF, dry-run response) and a CPQ regression check after the sign-in extraction.
+- Real field lists from the client.
+- Add the "Open completion form" link to the HubSpot deal and ticket records.

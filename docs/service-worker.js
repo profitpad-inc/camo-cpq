@@ -11,7 +11,7 @@
 // path for the same reason: a relative "./service-worker.js" resolves
 // differently depending on whether the *page's own* URL has a trailing
 // slash, so it can silently 404 rather than always finding this file.
-const CACHE_NAME = "cpq-v2-cache-v6";
+const CACHE_NAME = "cpq-v2-cache-v7";
 
 // Only pre-cache the app shell — sheets data is cached at runtime on first load.
 // Keeping external URLs out of PRECACHE_URLS prevents a single fetch failure
@@ -24,6 +24,7 @@ const PRECACHE_URLS = [
   "./cpq/vendor/flatpickr.min.css",
   "./cpq/vendor/flatpickr.min.js",
   "./globals/global.css",
+  "./globals/google-auth.js",
   "https://4185119.fs1.hubspotusercontent-na2.net/hubfs/4185119/Favicon%20CM.png",
   "https://4185119.fs1.hubspotusercontent-na2.net/hubfs/4185119/california%20mobility%20horizontal%20white%20background.png",
 ];
@@ -55,6 +56,10 @@ self.addEventListener("fetch", (event) => {
 
   if (request.method !== "GET") return;
 
+  // The completion forms are online-only and their lookups return customer
+  // details, so they're left to the network and never written to the cache.
+  if (request.url.includes("/webhook/camo-forms/")) return;
+
   event.respondWith(
     (async () => {
       try {
@@ -72,7 +77,10 @@ self.addEventListener("fetch", (event) => {
         const cached = await caches.match(request);
         if (cached) return cached;
 
-        if (request.mode === "navigate") {
+        // Only the CPQ has an offline shell to fall back to. Other apps under
+        // docs/ (e.g. the online-only forms/) must not be answered with the
+        // CPQ's page when offline.
+        if (request.mode === "navigate" && new URL(request.url).pathname.includes("/cpq")) {
           return caches.match("./cpq/index.html");
         }
         return Response.error();

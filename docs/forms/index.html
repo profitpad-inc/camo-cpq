@@ -1,0 +1,50 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Camo Completion Forms</title>
+
+  <link rel="icon" type="image/png" href="https://4185119.fs1.hubspotusercontent-na2.net/hubfs/4185119/Favicon%20CM.png" sizes="32x32" />
+
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Lexend+Deca:wght@400;500;600;700&display=swap" rel="stylesheet">
+
+  <link href="../globals/global.css" rel="stylesheet">
+  <!-- The CPQ's stylesheet carries the shared shell, buttons, inputs and cards;
+       forms/styles.css only adds what this app needs on top. -->
+  <link href="../cpq/styles.css" rel="stylesheet">
+  <link href="./styles.css" rel="stylesheet">
+
+  <meta name="theme-color" content="#56b0cb" />
+
+  <script id="google-identity-script" src="https://accounts.google.com/gsi/client" async defer></script>
+</head>
+
+<body class="page">
+  <div class="app-shell">
+    <div class="app-shell__header-pad">
+      <header class="site-header">
+        <div class="site-header__inner">
+          <img class="site-header__logo" src="https://4185119.fs1.hubspotusercontent-na2.net/hubfs/4185119/california%20mobility%20horizontal%20white%20background.png" alt="California Mobility" />
+          <div class="site-header__user" id="header-user-menu"></div>
+        </div>
+      </header>
+    </div>
+
+    <main id="app" class="app-main"></main>
+
+    <footer class="site-footer">
+      &copy; 2026 California Mobility. Completion forms.
+    </footer>
+  </div>
+
+  <script src="../globals/google-auth.js"></script>
+  <script src="./vendor/pdf-lib.min.js"></script>
+  <script src="./fields.js"></script>
+  <script src="./app.js"></script>
+</body>
+
+</html>
