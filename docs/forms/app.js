@@ -519,8 +519,12 @@ function backToForm() {
 // --- voice notes ---
 
 let mediaRecorder = null;
+let recordingStream = null;
 let recordedChunks = [];
 let recordTimer = null;
+// The finished voice note that was there before "Record again", kept until
+// the new recording is stopped so Cancel can put it back.
+let voiceBeforeRecording = null;
 
 function pickAudioMime() {
   if (!window.MediaRecorder) return null;
@@ -528,12 +532,28 @@ function pickAudioMime() {
   return candidates.find((m) => MediaRecorder.isTypeSupported(m)) || "";
 }
 
-function resetVoice() {
+// Stops the recorder, mic and meter without keeping what was recorded.
+function discardRecording() {
   if (mediaRecorder && mediaRecorder.state !== "inactive") {
     mediaRecorder.onstop = null;
     mediaRecorder.stop();
   }
+  mediaRecorder = null;
+  recordedChunks = [];
   clearInterval(recordTimer);
+  stopLevelMeter();
+  if (recordingStream) recordingStream.getTracks().forEach((t) => t.stop());
+  recordingStream = null;
+}
+
+function dropVoiceBeforeRecording() {
+  if (voiceBeforeRecording?.url) URL.revokeObjectURL(voiceBeforeRecording.url);
+  voiceBeforeRecording = null;
+}
+
+function resetVoice() {
+  discardRecording();
+  dropVoiceBeforeRecording();
   if (state.voice.url) URL.revokeObjectURL(state.voice.url);
   state.voice = emptyVoice();
 }
@@ -553,25 +573,36 @@ async function startRecording() {
     render();
     return;
   }
-  const previousSummary = state.voice.summary || state.voice.replacesSummary;
-  resetVoice();
-  state.voice.replacesSummary = previousSummary;
+  // A restart arrives here with status "recording" and the earlier voice
+  // note already set aside; otherwise set aside the current one (if done).
+  if (state.voice.status !== "recording") {
+    dropVoiceBeforeRecording();
+    if (state.voice.status === "done") voiceBeforeRecording = state.voice;
+    else if (state.voice.url) URL.revokeObjectURL(state.voice.url);
+  }
+  const previous = voiceBeforeRecording || state.voice;
+  const replacesSummary = previous.summary || previous.replacesSummary || "";
+  discardRecording();
+  state.voice = { ...emptyVoice(), replacesSummary };
+
+  recordingStream = stream;
   recordedChunks = [];
-  mediaRecorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
-  mediaRecorder.ondataavailable = (e) => {
+  const recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+  mediaRecorder = recorder;
+  recorder.ondataavailable = (e) => {
     if (e.data && e.data.size) recordedChunks.push(e.data);
   };
-  mediaRecorder.onstop = () => {
-    stream.getTracks().forEach((t) => t.stop());
-    clearInterval(recordTimer);
-    const type = mediaRecorder.mimeType || mime || "audio/webm";
+  recorder.onstop = () => {
+    const type = recorder.mimeType || mime || "audio/webm";
     const blob = new Blob(recordedChunks, { type });
+    discardRecording();
+    dropVoiceBeforeRecording();
     state.voice.blob = blob;
     state.voice.mime = type;
     state.voice.url = URL.createObjectURL(blob);
     transcribe();
   };
-  mediaRecorder.start(1000);
+  recorder.start(1000);
   state.voice.status = "recording";
   state.voice.seconds = 0;
   recordTimer = setInterval(() => {
@@ -580,11 +611,104 @@ async function startRecording() {
     const el = document.getElementById("voice-timer");
     if (el) el.textContent = formatSeconds(state.voice.seconds);
   }, 1000);
+  startLevelMeter(stream);
   render();
 }
 
 function stopRecording() {
   if (mediaRecorder && mediaRecorder.state !== "inactive") mediaRecorder.stop();
+}
+
+// Throws away the recording in progress and puts back the earlier voice note,
+// if there was one.
+function cancelRecording() {
+  discardRecording();
+  const previous = voiceBeforeRecording;
+  voiceBeforeRecording = null;
+  state.voice = previous || emptyVoice();
+  render();
+}
+
+// Throws away the recording in progress and starts a new one straight away.
+function restartRecording() {
+  discardRecording();
+  startRecording();
+}
+
+// --- live mic level while recording ---
+// Bars that move with the voice, so the tech can see the mic is picking them
+// up. Drawn from an AnalyserNode on the same stream. The canvas is looked up
+// every frame because render() replaces it.
+
+let meterAudioContext = null;
+let meterFrame = null;
+const METER_BARS = 32;
+
+function startLevelMeter(stream) {
+  stopLevelMeter();
+  const AudioCtx = window.AudioContext || window.webkitAudioContext;
+  if (!AudioCtx) return;
+  const ctx = new AudioCtx();
+  meterAudioContext = ctx;
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 1024;
+  analyser.smoothingTimeConstant = 0.6;
+  ctx.createMediaStreamSource(stream).connect(analyser);
+  const samples = new Uint8Array(analyser.fftSize);
+  const levels = new Array(METER_BARS).fill(0);
+  let lastPush = 0;
+
+  const draw = (now) => {
+    meterFrame = requestAnimationFrame(draw);
+    analyser.getByteTimeDomainData(samples);
+    let sum = 0;
+    for (let i = 0; i < samples.length; i++) {
+      const v = (samples[i] - 128) / 128;
+      sum += v * v;
+    }
+    // RMS, boosted so normal speech fills most of the height.
+    const level = Math.min(1, Math.sqrt(sum / samples.length) * 4);
+    if (now - lastPush > 70) {
+      levels.shift();
+      levels.push(level);
+      lastPush = now;
+    } else {
+      levels[levels.length - 1] = Math.max(levels[levels.length - 1], level);
+    }
+
+    const canvas = document.getElementById("voice-meter");
+    if (!canvas) return;
+    const dpr = window.devicePixelRatio || 1;
+    const w = canvas.clientWidth;
+    const h = canvas.clientHeight;
+    if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+    const g = canvas.getContext("2d");
+    g.setTransform(dpr, 0, 0, dpr, 0, 0);
+    g.clearRect(0, 0, w, h);
+    g.fillStyle = getComputedStyle(canvas).color;
+    const slot = w / METER_BARS;
+    const barW = Math.max(2, slot * 0.55);
+    levels.forEach((l, i) => {
+      const barH = Math.max(3, l * h);
+      const x = i * slot + (slot - barW) / 2;
+      const y = (h - barH) / 2;
+      g.beginPath();
+      if (g.roundRect) g.roundRect(x, y, barW, barH, barW / 2);
+      else g.rect(x, y, barW, barH);
+      g.fill();
+    });
+  };
+  meterFrame = requestAnimationFrame(draw);
+}
+
+function stopLevelMeter() {
+  if (meterFrame) cancelAnimationFrame(meterFrame);
+  meterFrame = null;
+  if (meterAudioContext) meterAudioContext.close().catch(() => {});
+  meterAudioContext = null;
 }
 
 function audioFileName(mime) {
@@ -1166,10 +1290,15 @@ function voiceHtml() {
   let body = "";
   if (v.status === "recording") {
     body = `
-      <div class="voice__row">
+      <div class="voice__recording">
         <span class="voice__dot" aria-hidden="true"></span>
-        <span>Recording <span id="voice-timer">${formatSeconds(v.seconds)}</span></span>
+        <span class="voice__status">Recording <span id="voice-timer">${formatSeconds(v.seconds)}</span></span>
+        <canvas id="voice-meter" class="voice__meter" aria-hidden="true"></canvas>
+      </div>
+      <div class="voice__row">
         <button type="button" class="btn btn--primary" data-action="stop-recording">Stop</button>
+        <button type="button" class="btn btn--muted" data-action="restart-recording">Restart</button>
+        <button type="button" class="btn btn--muted" data-action="cancel-recording">Cancel</button>
       </div>`;
   } else if (v.status === "transcribing") {
     body = `<div class="panel__loading"><span class="spinner" aria-hidden="true"></span>Transcribing and summarizing…</div>`;
@@ -1472,6 +1601,12 @@ document.addEventListener("click", (e) => {
       break;
     case "stop-recording":
       stopRecording();
+      break;
+    case "restart-recording":
+      restartRecording();
+      break;
+    case "cancel-recording":
+      cancelRecording();
       break;
     case "retry-transcribe":
       transcribe();

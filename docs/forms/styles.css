@@ -140,6 +140,28 @@
   font-variant-numeric: tabular-nums;
 }
 
+.voice__recording {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  background: var(--color-gray-50);
+  border: 1px solid var(--color-gray-200);
+  border-radius: 0.75rem;
+}
+
+.voice__status {
+  flex-shrink: 0;
+}
+
+/* Live mic level, drawn by app.js in the text color set here. */
+.voice__meter {
+  flex: 1;
+  min-width: 0;
+  height: 2.5rem;
+  color: var(--color-brand);
+}
+
 .voice__audio {
   width: 100%;
   max-width: 28rem;
