@@ -88,6 +88,9 @@ function emptyVoice() {
     mime: null,
     transcript: "",
     summary: "",
+    // The previous recording's summary, so a re-record can swap it in place
+    // in the notes instead of adding a second one.
+    replacesSummary: "",
     error: null,
   };
 }
@@ -550,7 +553,9 @@ async function startRecording() {
     render();
     return;
   }
+  const previousSummary = state.voice.summary || state.voice.replacesSummary;
   resetVoice();
+  state.voice.replacesSummary = previousSummary;
   recordedChunks = [];
   mediaRecorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
   mediaRecorder.ondataavailable = (e) => {
@@ -600,6 +605,8 @@ async function transcribe() {
     state.voice.transcript = (data.transcript || "").trim();
     state.voice.summary = (data.summary || "").trim();
     state.voice.status = "done";
+    placeSummaryInNotes(state.voice.summary, state.voice.replacesSummary);
+    state.voice.replacesSummary = "";
     saveDraft();
   } catch (e) {
     state.voice.status = "error";
@@ -610,9 +617,25 @@ async function transcribe() {
 
 function deleteVoiceNote() {
   if (!window.confirm("Delete this voice note?")) return;
+  placeSummaryInNotes("", state.voice.summary);
   resetVoice();
   saveDraft();
   render();
+}
+
+// The voice note's summary lives in the technician notes, where the tech can
+// edit it. A new summary goes underneath anything already typed. If the
+// previous summary is still there word for word, it's replaced (re-record) or
+// removed (delete); once the tech has edited it, it's left alone.
+function placeSummaryInNotes(summary, previous) {
+  const notes = state.notes;
+  if (previous && notes.includes(previous)) {
+    state.notes = notes.replace(previous, summary).replace(/\n{3,}/g, "\n\n").trim();
+    return;
+  }
+  if (!summary) return;
+  const typed = notes.trimEnd();
+  state.notes = typed ? `${typed}\n\n${summary}` : summary;
 }
 
 // --- signature pad ---
@@ -945,23 +968,16 @@ async function buildPdf(signedAt) {
 
   // notes
   const notes = state.notes.trim();
-  if (notes || state.voice.summary) {
+  // The voice note summary is already part of the notes text.
+  if (notes) {
     ensure(40);
     y -= 26;
     text("NOTES", { size: 9, f: bold, color: brand });
     y -= 4;
-    if (notes) {
-      ensure(30);
-      y -= 16;
-      text("Technician notes", { size: 8.5, f: bold, color: muted });
-      paragraph(notes, { size: 10.5 });
-    }
-    if (state.voice.summary) {
-      ensure(30);
-      y -= 16;
-      text("Voice note summary", { size: 8.5, f: bold, color: muted });
-      paragraph(state.voice.summary, { size: 10.5 });
-    }
+    ensure(30);
+    y -= 16;
+    text("Technician notes", { size: 8.5, f: bold, color: muted });
+    paragraph(notes, { size: 10.5 });
   }
 
   // signature block, kept together on one page
@@ -1159,8 +1175,7 @@ function voiceHtml() {
     body = `<div class="panel__loading"><span class="spinner" aria-hidden="true"></span>Transcribing and summarizing…</div>`;
   } else if (v.status === "done") {
     body = `
-      ${v.url ? `<audio class="voice__audio" controls src="${v.url}"></audio>` : `<p class="muted-text">Recording not kept on this device after a reload; its summary and transcript are below.</p>`}
-      ${v.summary ? `<div class="voice__block"><div class="field__label">Summary</div><p>${escapeHtml(v.summary)}</p></div>` : ""}
+      ${v.url ? `<audio class="voice__audio" controls src="${v.url}"></audio>` : `<p class="muted-text">Recording not kept on this device after a reload; its transcript is below.</p>`}
       ${v.transcript ? `<details class="voice__block"><summary class="field__label">Full transcript</summary><p>${escapeHtml(v.transcript)}</p></details>` : ""}
       <div class="voice__row">
         <button type="button" class="btn btn--muted" data-action="start-recording">Record again</button>
@@ -1193,7 +1208,7 @@ function fillHtml() {
       </section>`).join("")}
     <section class="panel forms-section">
       <h2 class="section-title">Notes</h2>
-      <p class="muted-text">Type a note, record one, or both. Notes go on the HubSpot record; a recording gets a short summary with the transcript attached.</p>
+      <p class="muted-text">Type a note, record one, or both. A recording's summary is added to the notes below anything already typed, and you can edit it. Notes go on the HubSpot record with the transcript attached.</p>
       <div class="field field--full">
         <label class="field__label" for="field-notes">Technician notes</label>
         <textarea id="field-notes" data-action="set-notes" ${FIELD_NO_AUTOFILL_ATTRS} class="input input--block field__textarea" rows="4">${escapeHtml(state.notes)}</textarea>
@@ -1233,11 +1248,10 @@ function reviewHtml() {
           <div class="review__item ${f.type === "checklist" || f.type === "textarea" ? "review__item--full" : ""}">
             <dt>${escapeHtml(f.label)}</dt><dd>${reviewValueHtml(f)}</dd>
           </div>`).join("")}</dl>`).join("")}
-      ${state.notes.trim() || state.voice.summary ? `
+      ${state.notes.trim() ? `
         <h3 class="review__section">Notes</h3>
         <dl class="review__grid">
-          ${state.notes.trim() ? `<div class="review__item review__item--full"><dt>Technician notes</dt><dd><div class="review__value">${escapeHtml(state.notes.trim())}</div></dd></div>` : ""}
-          ${state.voice.summary ? `<div class="review__item review__item--full"><dt>Voice note summary</dt><dd><div class="review__value">${escapeHtml(state.voice.summary)}</div></dd></div>` : ""}
+          <div class="review__item review__item--full"><dt>Technician notes</dt><dd><div class="review__value">${escapeHtml(state.notes.trim())}</div></dd></div>
         </dl>` : ""}
       <button type="button" class="btn btn--muted" data-action="back-to-form" ${locked ? "disabled" : ""}>Edit the form</button>
     </section>
