@@ -132,6 +132,9 @@
 }
 
 .app-main {
+  /* Fills the rest of .app-shell's full-height column, so the dev bypass
+     banner and the footer always sit at the bottom of the page. */
+  flex: 1 0 auto;
   margin-inline: auto;
   width: 100%;
   padding: 1rem;

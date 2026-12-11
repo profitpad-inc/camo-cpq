@@ -15,6 +15,7 @@
   <link href="../globals/global.css" rel="stylesheet">
   <!-- The CPQ's stylesheet carries the shared shell, buttons, inputs and cards;
        forms/styles.css only adds what this app needs on top. -->
+  <link href="../cpq/vendor/flatpickr.min.css" rel="stylesheet">
   <link href="../cpq/styles.css" rel="stylesheet">
   <link href="./styles.css" rel="stylesheet">
 
@@ -36,14 +37,20 @@
 
     <main id="app" class="app-main"></main>
 
+    <div class="app-shell__header-pad">
+      <div id="dev-bypass-banner" style="display:none; background:#b45309; color:#fff; font:600 13px/1.4 var(--font-sans); text-align:center; padding:4px 8px; border-radius: 100px;"></div>
+    </div>
+
     <footer class="site-footer">
       &copy; 2026 California Mobility. Completion forms.
     </footer>
   </div>
 
   <script src="../globals/google-auth.js"></script>
+  <script src="../cpq/vendor/flatpickr.min.js"></script>
   <script src="./vendor/pdf-lib.min.js"></script>
   <script src="./fields.js"></script>
+  <script src="./pdf.js"></script>
   <script src="./app.js"></script>
 </body>
 

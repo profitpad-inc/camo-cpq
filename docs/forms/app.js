@@ -19,6 +19,47 @@ const MAX_RECORDING_SECONDS = 10 * 60;
 const FORM_FOR_RECORD_TYPE = { deal: "install", ticket: "service" };
 const RECORD_TYPE_LABEL = { deal: "Deal", ticket: "Service ticket" };
 
+// HubSpot record pages, same portal as the CPQ's HUBSPOT_DEAL_URL_BASE.
+// 0-3 is HubSpot's object type id for deals, 0-5 for tickets.
+const HUBSPOT_RECORD_URL_BASE = "https://app-na2.hubspot.com/contacts/4185119/record/";
+const HUBSPOT_OBJECT_TYPE_ID = { deal: "0-3", ticket: "0-5" };
+
+function hubspotRecordUrl(type, id) {
+  const objectType = HUBSPOT_OBJECT_TYPE_ID[type];
+  return objectType && /^\d+$/.test(String(id)) ? `${HUBSPOT_RECORD_URL_BASE}${objectType}/${id}` : null;
+}
+
+// The two notes on every form, each with its own text and voice note.
+// customerFacing notes go on the signed PDF (and so the customer's emailed
+// copy); internal notes only go on the HubSpot note. `tab` is the short
+// label for the tab strip.
+const NOTE_KINDS = [
+  {
+    key: "tech",
+    tab: "For customer",
+    label: "Technician notes for the customer",
+    hint: "What was done and what the customer should know.",
+    customerFacing: true,
+  },
+  {
+    key: "internal",
+    tab: "Internal",
+    label: "Internal notes",
+    hint: "For the team only.",
+    customerFacing: false,
+  },
+];
+const NOTE_KIND_KEYS = NOTE_KINDS.map((k) => k.key);
+const noteKind = (key) => NOTE_KINDS.find((k) => k.key === key);
+
+function emptyNotes() {
+  return Object.fromEntries(NOTE_KIND_KEYS.map((k) => [k, ""]));
+}
+
+function emptyVoices() {
+  return Object.fromEntries(NOTE_KIND_KEYS.map((k) => [k, emptyVoice()]));
+}
+
 // Same opt-out the CPQ uses, so password managers don't offer to fill these.
 const FIELD_NO_AUTOFILL_ATTRS =
   'autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-dashlane-ignore="true" data-form-type="other"';
@@ -40,6 +81,9 @@ const state = {
   userEmail: null,
   userName: null,
   userMenuOpen: false,
+  // true when the local dev auth bypass is active, see "local dev auth bypass"
+  devBypass: false,
+  devPassword: null,
 
   step: "pick", // pick | fill | review | done
 
@@ -56,16 +100,30 @@ const state = {
   record: null, // { id, type, properties }
   contact: null,
   company: null,
+  // the deal's line items, [{ sku, name, quantity }]: [] when it has none,
+  // null when unknown (tickets, or the lookup couldn't read them)
+  lineItems: null,
   formType: null,
 
   // the form
   values: {},
   errors: {},
-  notes: "",
-  voice: emptyVoice(),
+  // unsigned PDF preview on the review page, see buildPreview()
+  preview: null,
+
+  // per note kind, see NOTE_KINDS
+  notes: emptyNotes(),
+  voices: emptyVoices(),
+  notesTab: "tech",
+
+  // photos per "photos" field: { [key]: [{ dataUrl }] }. Kept in memory
+  // only, like the recordings: too big for the localStorage draft.
+  photos: {},
+  photoNotice: null,
 
   // review and sign
   signerName: "",
+  signerRelationship: "",
   signatureDataUrl: null,
   emailCustomer: false,
   customerEmail: "",
@@ -164,9 +222,13 @@ function apiError(code, message) {
 async function api(path, { method = "GET", query = {}, body, idToken = state.idToken } = {}) {
   const url = new URL(`${FORMS_API}/${path}`);
   Object.entries(query).forEach(([k, v]) => url.searchParams.set(k, v));
+  // On the local dev bypass the n8n google_auth nodes accept ?p= instead of a
+  // Google token, see "local dev auth bypass" below.
+  if (state.devPassword) url.searchParams.set("p", state.devPassword);
+  const headers = state.devPassword ? {} : { Authorization: `Bearer ${idToken}` };
   let res;
   try {
-    res = await fetch(url, { method, headers: { Authorization: `Bearer ${idToken}` }, body });
+    res = await fetch(url, { method, headers, body });
   } catch {
     throw apiError("network", "Could not reach the forms service. Check your connection and try again.");
   }
@@ -237,7 +299,64 @@ async function authenticate(idToken, isReplay) {
   }
 }
 
+// --- local dev auth bypass ---
+// Same as the CPQ's (see "local dev auth bypass" in ../cpq/app.js): skips the
+// Google Sign-In click on localhost or a private LAN address, and only when
+// the gitignored ../cpq/dev-auth.local.js exists and defines
+// window.__CPQ_DEV_AUTH__.password. The forms reuse the CPQ's file so there's
+// one password to keep. Every API call then sends ?p=<password> instead of a
+// Google token; the three camo-forms n8n workflows accept it only from a
+// localhost or 10.88.111 Origin, same gate as "fetch pricing data".
+function isLocalDevHost(hostname) {
+  if (hostname === "localhost" || hostname === "127.0.0.1") return true;
+  return /^(10\.|172\.(1[6-9]|2\d|3[01])\.|192\.168\.)/.test(hostname);
+}
+
+const DEV_BYPASS_CANDIDATE = isLocalDevHost(window.location.hostname);
+
+function loadDevAuthConfig() {
+  return new Promise((resolve) => {
+    const script = document.createElement("script");
+    script.src = "../cpq/dev-auth.local.js";
+    script.onload = () => resolve(window.__CPQ_DEV_AUTH__ || null);
+    script.onerror = () => resolve(null);
+    document.head.appendChild(script);
+  });
+}
+
+async function authenticateWithDevBypass(password) {
+  state.authLoading = true;
+  state.authError = null;
+  state.devPassword = password;
+  render();
+  try {
+    const data = await api("lookup", { query: { fetch: "ping" } });
+    state.authed = true;
+    state.devBypass = true;
+    state.userEmail = data.email || null;
+    state.userName = "Local dev";
+    console.warn("[dev-auth] Google sign-in bypassed via ../cpq/dev-auth.local.js; not a verified session.");
+    if (initialRecordId && !state.record) loadRecord(initialRecordType, initialRecordId);
+  } catch (e) {
+    state.devPassword = null;
+    state.authError =
+      e.code === "unauthorized"
+        ? "Dev bypass password was rejected by the forms service. Check the password in ../cpq/dev-auth.local.js."
+        : e.message;
+  } finally {
+    state.authLoading = false;
+    state.checkingSession = false;
+    render();
+  }
+}
+
 function signOut() {
+  if (state.devBypass) {
+    // Google was never initialized on this boot path; reloading re-runs the
+    // same dev bypass check from scratch.
+    window.location.reload();
+    return;
+  }
   CamoAuth.disableAutoSelect();
   sessionStore.clear();
   window.location.href = window.location.pathname;
@@ -313,12 +432,18 @@ function openRecord(data) {
   state.record = data.record;
   state.contact = data.contact || null;
   state.company = data.company || null;
+  state.lineItems = Array.isArray(data.line_items) ? data.line_items : null;
   state.formType = FORM_FOR_RECORD_TYPE[data.record.type];
   state.values = prefillValues();
   state.errors = {};
-  state.notes = "";
-  resetVoice();
+  state.notes = emptyNotes();
+  state.notesTab = "tech";
+  resetAllVoices();
+  state.photos = {};
+  state.photoNotice = null;
+  photoEpoch++;
   state.signerName = state.values.customer_name || "";
+  state.signerRelationship = "";
   state.signatureDataUrl = null;
   state.customerEmail = state.contact?.email || "";
   state.emailCustomer = false;
@@ -332,11 +457,15 @@ function openRecord(data) {
 }
 
 function changeRecord() {
-  if (isDirty() && !window.confirm("Leave this form? What you've filled in stays saved on this device for this record.")) return;
+  const leaveMessage = hasPhotos()
+    ? "Leave this form? What you've typed stays saved on this device for this record, but the photos will be lost."
+    : "Leave this form? What you've filled in stays saved on this device for this record.";
+  if (isDirty() && !window.confirm(leaveMessage)) return;
   state.step = "pick";
   state.record = null;
   state.formType = null;
-  resetVoice();
+  resetAllVoices();
+  clearPreview();
   setRecordInUrl(null, null);
   render();
 }
@@ -354,9 +483,46 @@ function setRecordInUrl(type, id) {
 
 // --- prefill ---
 
+// The deal's stairlift_model is a dropdown value like
+// "Bruno_Elite_CRE_2110_E"; the forms show it as words.
+function dealProductWords() {
+  return String(state.record?.properties?.stairlift_model || "").replace(/_+/g, " ").trim();
+}
+
+// Straight/Curved from keywords in the product name (FORM_STAIRLIFT_TYPE_KEYWORDS
+// in fields.js), blank when nothing matches.
+function stairliftTypeFromProduct() {
+  const words = dealProductWords().toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const squashed = words.join("");
+  const hit = (window.FORM_STAIRLIFT_TYPE_KEYWORDS || []).find(({ keyword }) => {
+    const k = keyword.toLowerCase().replace(/[^a-z0-9]/g, "");
+    return k.length <= 3 ? words.includes(k) : squashed.includes(k);
+  });
+  return hit ? hit.type : "";
+}
+
+// Remotes on the deal's line items: the summed quantity of every line whose
+// SKU contains "remote" (any case). "0" when the deal has line items but no
+// remote; blank when it has no line items or they couldn't be read.
+function remotesFromLineItems() {
+  if (!state.lineItems || state.lineItems.length === 0) return "";
+  const total = state.lineItems
+    .filter((li) => /remote/i.test(li.sku || ""))
+    .reduce((sum, li) => sum + (Number(li.quantity) || 0), 0);
+  return String(total);
+}
+
 function resolvePrefillPart(path) {
   if (path === "$today") return todayInput();
   if (path === "$user") return state.userName || state.userEmail || "";
+  if (path === "$product") return dealProductWords();
+  if (path === "$manufacturer") return dealProductWords().split(" ")[0] || "";
+  if (path === "$stairliftType") return stairliftTypeFromProduct();
+  if (path === "$remotes") return remotesFromLineItems();
+  if (path.startsWith("$warrantyTerm:")) {
+    const terms = window.FORM_WARRANTY.termsByManufacturer[dealProductWords().split(" ")[0]] || {};
+    return terms[path.slice("$warrantyTerm:".length)] || "";
+  }
   const [source, ...rest] = path.split(".");
   const key = rest.join(".");
   const obj =
@@ -369,9 +535,13 @@ function resolvePrefillPart(path) {
 
 function prefillValue(field) {
   if (field.type === "checklist") return [];
+  if (field.type === "photos") return "";
   if (!field.prefill) return "";
   const parts = Array.isArray(field.prefill) ? field.prefill : [field.prefill];
-  return parts.map(resolvePrefillPart).filter(Boolean).join(" ");
+  const value = parts.map(resolvePrefillPart).filter(Boolean).join(" ");
+  // A one-line input can't hold line breaks (HubSpot's multi-line properties,
+  // e.g. the deal's serial_numbers), so they become ", ".
+  return field.type === "textarea" ? value : value.replace(/\s*\n+\s*/g, ", ");
 }
 
 function prefillValues() {
@@ -402,8 +572,7 @@ function saveDraft() {
     localStorage.setItem(key, JSON.stringify({
       values: state.values,
       notes: state.notes,
-      transcript: state.voice.transcript,
-      summary: state.voice.summary,
+      voices: Object.fromEntries(NOTE_KIND_KEYS.map((k) => [k, { transcript: state.voices[k].transcript, summary: state.voices[k].summary }])),
       savedAt: Date.now(),
     }));
   } catch {
@@ -417,18 +586,66 @@ function restoreDraft() {
   try {
     const draft = JSON.parse(localStorage.getItem(key) || "null");
     if (!draft) return;
+    const { values: draftValues, extraNotes } = migrateDraftValues(draft.values || {});
+    // A blank in the draft doesn't wipe out a prefill: the draft may predate
+    // that prefill (or the HubSpot value was added since), and a field the
+    // tech cleared on purpose is rare enough to just clear again.
+    const isBlank = (v) => v == null || v === "";
     Object.keys(state.values).forEach((k) => {
-      if (draft.values && k in draft.values) state.values[k] = draft.values[k];
+      if (!(k in draftValues)) return;
+      if (isBlank(draftValues[k]) && !isBlank(state.values[k])) return;
+      state.values[k] = draftValues[k];
     });
-    state.notes = draft.notes || "";
-    if (draft.transcript || draft.summary) {
-      // The recording itself isn't kept (too big for storage), only its text.
-      state.voice = { ...emptyVoice(), status: "done", transcript: draft.transcript || "", summary: draft.summary || "" };
+    // Drafts from before the notes were split had one notes string and one
+    // voice note; those went on the customer's copy, so they become "For
+    // customer". A short-lived "customer" (Customer comments) note is folded
+    // into "For customer" too, so nothing typed is lost.
+    const legacy = typeof draft.notes === "string";
+    const notes = legacy ? { tech: draft.notes } : { ...(draft.notes || {}) };
+    if (!legacy && typeof notes.customer === "string" && notes.customer.trim()) {
+      notes.tech = [notes.customer.trim(), (notes.tech || "").trim()].filter(Boolean).join("\n\n");
     }
+    if (extraNotes) notes.tech = [(notes.tech || "").trim(), extraNotes].filter(Boolean).join("\n\n");
+    const voices = legacy ? { tech: { transcript: draft.transcript, summary: draft.summary } } : draft.voices || {};
+    NOTE_KIND_KEYS.forEach((k) => {
+      state.notes[k] = typeof notes[k] === "string" ? notes[k] : "";
+      const v = voices[k];
+      if (v && (v.transcript || v.summary)) {
+        // The recording itself isn't kept (too big for storage), only its text.
+        state.voices[k] = { ...emptyVoice(), status: "done", transcript: v.transcript || "", summary: v.summary || "" };
+      }
+    });
     state.signerName = state.values.customer_name || state.signerName;
   } catch {
     // corrupt draft, ignore
   }
+}
+
+// Drafts saved before the 2026-12-10 field rewrite used other keys. Renamed
+// fields carry over; values with no field any more go into the technician
+// notes so nothing typed is lost. Old checklists don't carry over (their
+// items changed). Returns { values, extraNotes }.
+const DRAFT_KEY_RENAMES = {
+  install_street: "street", install_city: "city", install_zip: "zip",
+  service_street: "street", service_city: "city", service_zip: "zip",
+  install_date: "job_date", service_date: "job_date",
+  installer: "technician", stairlift_model: "product", issue_reported: "reported_issue",
+  serial_number: "serial_numbers",
+};
+const DRAFT_KEYS_TO_NOTES = {
+  customer_comments: "Customer comments", rail_length: "Rail length", parts_used: "Parts used", outcome: "Outcome",
+};
+
+function migrateDraftValues(old) {
+  const values = { ...old };
+  Object.entries(DRAFT_KEY_RENAMES).forEach(([from, to]) => {
+    if (from in old && !(to in old)) values[to] = old[from];
+  });
+  const extraNotes = Object.entries(DRAFT_KEYS_TO_NOTES)
+    .filter(([k]) => typeof old[k] === "string" && old[k].trim())
+    .map(([k, label]) => `${label}: ${old[k].trim()}`)
+    .join("\n");
+  return { values, extraNotes };
 }
 
 function clearDraft() {
@@ -446,11 +663,16 @@ function isDirty() {
   if (!state.record || state.step === "done") return false;
   const fresh = prefillValues();
   const changed = Object.keys(state.values).some((k) => JSON.stringify(state.values[k]) !== JSON.stringify(fresh[k]));
-  return changed || !!state.notes.trim() || state.voice.status === "done";
+  return changed || hasPhotos() || NOTE_KIND_KEYS.some((k) => state.notes[k].trim() || state.voices[k].status === "done");
+}
+
+function anyVoice(test) {
+  return NOTE_KIND_KEYS.some((k) => test(state.voices[k], k));
 }
 
 window.addEventListener("beforeunload", (e) => {
-  if (state.voice.status === "recording" || (isDirty() && state.voice.blob)) {
+  // Recordings and photos live only in memory; typed text is in the draft.
+  if (anyVoice((v) => v.status === "recording") || (isDirty() && (anyVoice((v) => v.blob) || hasPhotos()))) {
     e.preventDefault();
     e.returnValue = "";
   }
@@ -473,16 +695,125 @@ function toggleChecklistItem(key, item) {
   render();
 }
 
+// Checklist options are strings or { label, detail, pdfLabel }.
+function optionLabel(option) {
+  return typeof option === "string" ? option : option.label;
+}
+
+// Fills the placeholders fields.js text may use, for the form and review
+// pages (pdf.js fills them with page numbers instead).
+function fillFormText(text) {
+  const phone = (window.FORM_COMPANY.servicePhone || "").trim();
+  return String(text || "")
+    .replace(/\{atServicePhone\}/g, phone ? ` at ${phone}` : "")
+    .replace(/(page )?\{warrantyPage\}/g, "the warranty page")
+    .replace(/(page )?\{signoffPage\}/g, "the sign-off page");
+}
+
 function fieldError(field, value) {
   if (field.type === "checklist") {
     const ticked = Array.isArray(value) ? value : [];
-    if (field.required && field.options.some((o) => !ticked.includes(o))) return "Tick every item, or note in the comments why one wasn't done.";
+    // Each box gets an id so render() puts focus back on it after a toggle,
+    // which lets Tab / Space work through the list from the keyboard.
+    if (field.required && field.options.some((o) => !ticked.includes(optionLabel(o)))) return "Tick every item, or note in the comments why one wasn't done.";
+    return null;
+  }
+  if (field.type === "photos") {
+    if (field.required && !(state.photos[field.key] || []).length) return "Add at least one photo.";
     return null;
   }
   const v = (value || "").trim();
   if (field.required && !v) return "Required.";
   if (field.type === "email" && v && !isValidEmail(v)) return "Enter a valid email.";
   return null;
+}
+
+// --- photos ---
+// Shrunk on the device before they're kept: the PDF needs about 1600px at
+// most, and a phone photo straight off the camera can be 5 to 10 MB.
+const PHOTO_MAX_EDGE = 1600;
+
+function hasPhotos() {
+  return Object.values(state.photos).some((list) => list.length);
+}
+
+function photoField(key) {
+  return allFields().find((f) => f.key === key && f.type === "photos");
+}
+
+function shrinkPhoto(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      if (!img.naturalWidth || !img.naturalHeight) {
+        URL.revokeObjectURL(url);
+        reject(new Error("empty image"));
+        return;
+      }
+      const scale = Math.min(1, PHOTO_MAX_EDGE / Math.max(img.naturalWidth, img.naturalHeight));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(img.naturalWidth * scale);
+      canvas.height = Math.round(img.naturalHeight * scale);
+      canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
+      URL.revokeObjectURL(url);
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
+      if (!/^data:image\/jpeg;base64,./.test(dataUrl)) reject(new Error("could not encode image"));
+      else resolve(dataUrl);
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      reject(new Error("unreadable image"));
+    };
+    img.src = url;
+  });
+}
+
+// Bumped whenever the open record changes, so a batch still shrinking from
+// the previous record is dropped instead of landing on the new one.
+let photoEpoch = 0;
+
+// Each photo is added to the CURRENT list as soon as it's ready, so two
+// batches picked back to back both land, and the cap holds across them.
+async function addPhotos(key, files) {
+  const field = photoField(key);
+  if (!field) return;
+  const epoch = photoEpoch;
+  const max = field.max || 4;
+  let skipped = 0;
+  for (const file of files) {
+    if ((state.photos[key] || []).length >= max) {
+      skipped++;
+      continue;
+    }
+    let dataUrl;
+    try {
+      dataUrl = await shrinkPhoto(file);
+    } catch {
+      skipped++;
+      continue;
+    }
+    if (epoch !== photoEpoch) return;
+    const list = state.photos[key] || [];
+    if (list.length >= max) {
+      skipped++;
+      continue;
+    }
+    state.photos[key] = [...list, { dataUrl }];
+    if (state.errors[key]) delete state.errors[key];
+    render();
+  }
+  if (epoch !== photoEpoch) return;
+  state.photoNotice = skipped ? `${skipped === 1 ? "1 photo was" : `${skipped} photos were`} not added (${max} at most, images only).` : null;
+  render();
+}
+
+function removePhoto(key, index) {
+  const list = [...(state.photos[key] || [])];
+  list.splice(index, 1);
+  state.photos[key] = list;
+  state.photoNotice = null;
+  render();
 }
 
 function validateForm() {
@@ -496,7 +827,7 @@ function validateForm() {
 }
 
 function goToReview() {
-  if (state.voice.status === "recording") stopRecording();
+  if (recordingKind) stopRecording();
   if (!validateForm()) {
     render();
     const first = document.querySelector(".field--error");
@@ -506,22 +837,27 @@ function goToReview() {
   if (!state.signerName) state.signerName = state.values.customer_name || "";
   if (!state.customerEmail) state.customerEmail = state.values.customer_email || state.contact?.email || "";
   state.step = "review";
-  render();
   window.scrollTo(0, 0);
+  buildPreview();
 }
 
 function backToForm() {
+  clearPreview();
   state.step = "fill";
   render();
   window.scrollTo(0, 0);
 }
 
 // --- voice notes ---
+// Each note kind (NOTE_KINDS) has its own voice note in state.voices[kind].
+// There's one mic, so only one kind records at a time (recordingKind); the
+// others can still be transcribing.
 
 let mediaRecorder = null;
 let recordingStream = null;
 let recordedChunks = [];
 let recordTimer = null;
+let recordingKind = null;
 // The finished voice note that was there before "Record again", kept until
 // the new recording is stopped so Cancel can put it back.
 let voiceBeforeRecording = null;
@@ -551,17 +887,26 @@ function dropVoiceBeforeRecording() {
   voiceBeforeRecording = null;
 }
 
-function resetVoice() {
-  discardRecording();
-  dropVoiceBeforeRecording();
-  if (state.voice.url) URL.revokeObjectURL(state.voice.url);
-  state.voice = emptyVoice();
+function resetVoice(kind) {
+  if (recordingKind === kind) {
+    discardRecording();
+    dropVoiceBeforeRecording();
+    recordingKind = null;
+  }
+  if (state.voices[kind].url) URL.revokeObjectURL(state.voices[kind].url);
+  state.voices[kind] = emptyVoice();
 }
 
-async function startRecording() {
+function resetAllVoices() {
+  NOTE_KIND_KEYS.forEach(resetVoice);
+}
+
+async function startRecording(kind) {
+  if (recordingKind && recordingKind !== kind) return;
   const mime = pickAudioMime();
   if (mime === null || !navigator.mediaDevices?.getUserMedia) {
-    state.voice = { ...emptyVoice(), status: "error", error: "This browser can't record audio. Type the note instead." };
+    if (recordingKind === kind) recordingKind = null;
+    state.voices[kind] = { ...emptyVoice(), status: "error", error: "This browser can't record audio. Type the note instead." };
     render();
     return;
   }
@@ -569,21 +914,25 @@ async function startRecording() {
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: true });
   } catch {
-    state.voice = { ...emptyVoice(), status: "error", error: "Microphone access was blocked. Allow it in the browser settings, or type the note instead." };
+    if (recordingKind === kind) recordingKind = null;
+    state.voices[kind] = { ...emptyVoice(), status: "error", error: "Microphone access was blocked. Allow it in the browser settings, or type the note instead." };
     render();
     return;
   }
+  const current = state.voices[kind];
   // A restart arrives here with status "recording" and the earlier voice
   // note already set aside; otherwise set aside the current one (if done).
-  if (state.voice.status !== "recording") {
+  if (current.status !== "recording") {
     dropVoiceBeforeRecording();
-    if (state.voice.status === "done") voiceBeforeRecording = state.voice;
-    else if (state.voice.url) URL.revokeObjectURL(state.voice.url);
+    if (current.status === "done") voiceBeforeRecording = current;
+    else if (current.url) URL.revokeObjectURL(current.url);
   }
-  const previous = voiceBeforeRecording || state.voice;
+  const previous = voiceBeforeRecording || current;
   const replacesSummary = previous.summary || previous.replacesSummary || "";
   discardRecording();
-  state.voice = { ...emptyVoice(), replacesSummary };
+  const voice = { ...emptyVoice(), replacesSummary };
+  state.voices[kind] = voice;
+  recordingKind = kind;
 
   recordingStream = stream;
   recordedChunks = [];
@@ -597,19 +946,20 @@ async function startRecording() {
     const blob = new Blob(recordedChunks, { type });
     discardRecording();
     dropVoiceBeforeRecording();
-    state.voice.blob = blob;
-    state.voice.mime = type;
-    state.voice.url = URL.createObjectURL(blob);
-    transcribe();
+    recordingKind = null;
+    voice.blob = blob;
+    voice.mime = type;
+    voice.url = URL.createObjectURL(blob);
+    transcribe(kind);
   };
   recorder.start(1000);
-  state.voice.status = "recording";
-  state.voice.seconds = 0;
+  voice.status = "recording";
+  voice.seconds = 0;
   recordTimer = setInterval(() => {
-    state.voice.seconds += 1;
-    if (state.voice.seconds >= MAX_RECORDING_SECONDS) stopRecording();
+    voice.seconds += 1;
+    if (voice.seconds >= MAX_RECORDING_SECONDS) stopRecording();
     const el = document.getElementById("voice-timer");
-    if (el) el.textContent = formatSeconds(state.voice.seconds);
+    if (el) el.textContent = formatSeconds(voice.seconds);
   }, 1000);
   startLevelMeter(stream);
   render();
@@ -622,17 +972,22 @@ function stopRecording() {
 // Throws away the recording in progress and puts back the earlier voice note,
 // if there was one.
 function cancelRecording() {
+  const kind = recordingKind;
+  if (!kind) return;
   discardRecording();
+  recordingKind = null;
   const previous = voiceBeforeRecording;
   voiceBeforeRecording = null;
-  state.voice = previous || emptyVoice();
+  state.voices[kind] = previous || emptyVoice();
   render();
 }
 
 // Throws away the recording in progress and starts a new one straight away.
 function restartRecording() {
+  const kind = recordingKind;
+  if (!kind) return;
   discardRecording();
-  startRecording();
+  startRecording(kind);
 }
 
 // --- live mic level while recording ---
@@ -711,55 +1066,60 @@ function stopLevelMeter() {
   meterAudioContext = null;
 }
 
-function audioFileName(mime) {
+function audioFileName(mime, kind) {
   const ext = /mp4/.test(mime) ? "m4a" : /ogg/.test(mime) ? "ogg" : "webm";
-  return `voice-note.${ext}`;
+  return kind ? `voice-note-${kind}.${ext}` : `voice-note.${ext}`;
 }
 
-async function transcribe() {
-  if (!state.voice.blob) return;
-  state.voice.status = "transcribing";
-  state.voice.error = null;
+async function transcribe(kind) {
+  const voice = state.voices[kind];
+  if (!voice.blob) return;
+  voice.status = "transcribing";
+  voice.error = null;
   render();
   const body = new FormData();
-  body.append("audio", state.voice.blob, audioFileName(state.voice.mime));
+  body.append("audio", voice.blob, audioFileName(voice.mime, kind));
   body.append("form_type", state.formType || "");
+  body.append("note_type", kind);
   try {
     const data = await api("transcribe", { method: "POST", body });
-    state.voice.transcript = (data.transcript || "").trim();
-    state.voice.summary = (data.summary || "").trim();
-    state.voice.status = "done";
-    placeSummaryInNotes(state.voice.summary, state.voice.replacesSummary);
-    state.voice.replacesSummary = "";
+    // The note may have been deleted or re-recorded while this was running.
+    if (state.voices[kind] !== voice) return;
+    voice.transcript = (data.transcript || "").trim();
+    voice.summary = (data.summary || "").trim();
+    voice.status = "done";
+    placeSummaryInNotes(kind, voice.summary, voice.replacesSummary);
+    voice.replacesSummary = "";
     saveDraft();
   } catch (e) {
-    state.voice.status = "error";
-    handleApiError(e, (m) => (state.voice.error = m));
+    if (state.voices[kind] !== voice) return;
+    voice.status = "error";
+    handleApiError(e, (m) => (voice.error = m));
   }
   render();
 }
 
-function deleteVoiceNote() {
+function deleteVoiceNote(kind) {
   if (!window.confirm("Delete this voice note?")) return;
-  placeSummaryInNotes("", state.voice.summary);
-  resetVoice();
+  placeSummaryInNotes(kind, "", state.voices[kind].summary);
+  resetVoice(kind);
   saveDraft();
   render();
 }
 
-// The voice note's summary lives in the technician notes, where the tech can
+// A voice note's summary lives in its note's text box, where the tech can
 // edit it. A new summary goes underneath anything already typed. If the
 // previous summary is still there word for word, it's replaced (re-record) or
 // removed (delete); once the tech has edited it, it's left alone.
-function placeSummaryInNotes(summary, previous) {
-  const notes = state.notes;
+function placeSummaryInNotes(kind, summary, previous) {
+  const notes = state.notes[kind];
   if (previous && notes.includes(previous)) {
-    state.notes = notes.replace(previous, summary).replace(/\n{3,}/g, "\n\n").trim();
+    state.notes[kind] = notes.replace(previous, summary).replace(/\n{3,}/g, "\n\n").trim();
     return;
   }
   if (!summary) return;
   const typed = notes.trimEnd();
-  state.notes = typed ? `${typed}\n\n${summary}` : summary;
+  state.notes[kind] = typed ? `${typed}\n\n${summary}` : summary;
 }
 
 // --- signature pad ---
@@ -861,6 +1221,11 @@ function downloadBlob(blob, fileName) {
   setTimeout(() => URL.revokeObjectURL(url), 60000);
 }
 
+// The notes in NOTE_KINDS order, with their trimmed text and voice note.
+function noteSections() {
+  return NOTE_KINDS.map((kind) => ({ kind, text: state.notes[kind.key].trim(), voice: state.voices[kind.key] }));
+}
+
 function buildPayload(signedAt) {
   const form = currentForm();
   return {
@@ -874,13 +1239,26 @@ function buildPayload(signedAt) {
       key: f.key,
       label: f.label,
       type: f.type,
-      value: state.values[f.key],
+      // photos travel inside the PDF; the payload only says how many
+      value: f.type === "photos" ? (state.photos[f.key] || []).length : state.values[f.key],
     })),
-    notes: state.notes.trim(),
-    voice_summary: state.voice.summary,
-    voice_transcript: state.voice.transcript,
-    has_recording: !!state.voice.blob,
+    // One entry per note kind, in NOTE_KINDS order. Each recording is sent
+    // as its own file part, named by audio_field.
+    notes_sections: noteSections().map(({ kind, text, voice }) => ({
+      key: kind.key,
+      label: kind.label,
+      customer_facing: kind.customerFacing,
+      text,
+      voice_summary: voice.summary || "",
+      voice_transcript: voice.transcript || "",
+      has_recording: !!voice.blob,
+      audio_field: voice.blob ? `audio_${kind.key}` : null,
+    })),
+    // Older single-note fields, kept so the payload still reads on its own.
+    notes: noteSections().filter((n) => n.text).map((n) => `${n.kind.label}:\n${n.text}`).join("\n\n"),
+    has_recording: anyVoice((v) => v.blob),
     signer_name: state.signerName.trim(),
+    signer_relationship: state.signerRelationship.trim(),
     signed_at: signedAt,
     signed_at_display: formatSignedAt(signedAt),
     tech_name: state.userName || "",
@@ -921,7 +1299,10 @@ async function confirmAndSubmit() {
 
   const body = new FormData();
   body.append("pdf", state.pdfBlob, state.pdfFileName);
-  if (state.voice.blob) body.append("audio", state.voice.blob, audioFileName(state.voice.mime));
+  NOTE_KIND_KEYS.forEach((k) => {
+    const v = state.voices[k];
+    if (v.blob) body.append(`audio_${k}`, v.blob, audioFileName(v.mime, k));
+  });
   body.append("payload", JSON.stringify(buildPayload(state.signedAt)));
 
   try {
@@ -945,11 +1326,15 @@ function invalidatePdf() {
 }
 
 function startAnother() {
-  resetVoice();
+  resetAllVoices();
+  clearPreview();
   invalidatePdf();
   state.step = "pick";
   state.record = null;
   state.formType = null;
+  state.photos = {};
+  state.photoNotice = null;
+  photoEpoch++;
   state.result = null;
   state.searchQuery = "";
   state.searchResults = [];
@@ -957,180 +1342,201 @@ function startAnother() {
   render();
 }
 
-// --- PDF (pdf-lib, US Letter) ---
-
-// pdf-lib's standard fonts only encode WinAnsi; anything else (emoji, most
-// non-Latin scripts) would throw, so it's swapped for "?" on the PDF only.
-function pdfSafe(text) {
-  return String(text ?? "")
-    .replace(/\r\n?/g, "\n")
-    .replace(/[‘’]/g, "'")
-    .replace(/[“”]/g, '"')
-    .replace(/[–—]/g, "-")
-    .replace(/…/g, "...")
-    .replace(/\t/g, "  ")
-    .replace(/[^\n\x20-\x7E\xA0-\xFF]/g, "?");
-}
-
-function wrapText(text, font, size, maxWidth) {
-  const lines = [];
-  pdfSafe(text).split("\n").forEach((para) => {
-    const words = para.split(/ +/);
-    let line = "";
-    words.forEach((word) => {
-      const candidate = line ? `${line} ${word}` : word;
-      if (font.widthOfTextAtSize(candidate, size) <= maxWidth) {
-        line = candidate;
-        return;
-      }
-      if (line) lines.push(line);
-      // a single word wider than the line gets hard-broken
-      let rest = word;
-      while (font.widthOfTextAtSize(rest, size) > maxWidth) {
-        let i = rest.length;
-        while (i > 1 && font.widthOfTextAtSize(rest.slice(0, i), size) > maxWidth) i--;
-        lines.push(rest.slice(0, i));
-        rest = rest.slice(i);
-      }
-      line = rest;
-    });
-    lines.push(line);
-  });
-  return lines;
-}
+// --- PDF ---
+// Laid out by pdf.js (window.CamoPdf) like California Mobility's package
+// templates. Only customer-facing notes go on it: it's the customer's copy.
 
 function displayValue(field, value) {
   if (field.type === "date") return formatDateValue(value);
-  return (value || "").trim();
+  return String(value ?? "").trim();
 }
 
-async function buildPdf(signedAt) {
-  const { PDFDocument, StandardFonts, rgb } = window.PDFLib;
-  const form = currentForm();
-  const doc = await PDFDocument.create();
-  doc.setTitle(`${form.title}: ${recordDisplayName()}`);
-  doc.setAuthor("California Mobility");
-  doc.setCreator("Camo completion forms");
-
-  const font = await doc.embedFont(StandardFonts.Helvetica);
-  const bold = await doc.embedFont(StandardFonts.HelveticaBold);
-  const ink = rgb(0.07, 0.09, 0.15);
-  const muted = rgb(0.42, 0.45, 0.5);
-  const brand = rgb(0.337, 0.69, 0.796);
-  const rule = rgb(0.85, 0.86, 0.88);
-
-  const W = 612;
-  const H = 792;
-  const M = 50;
-  const CW = W - M * 2;
-  let page;
-  let y;
-
-  const newPage = () => {
-    page = doc.addPage([W, H]);
-    y = H - M;
-  };
-  const ensure = (needed) => {
-    if (y - needed < M + 20) newPage();
-  };
-  const text = (str, { x = M, size = 10, f = font, color = ink } = {}) => {
-    page.drawText(pdfSafe(str), { x, y, size, font: f, color });
-  };
-  const paragraph = (str, { x = M, size = 10, f = font, color = ink, width = CW, leading = 1.35 } = {}) => {
-    wrapText(str, f, size, width).forEach((line) => {
-      ensure(size * leading);
-      y -= size * leading;
-      text(line, { x, size, f, color });
-    });
-  };
-
-  newPage();
-
-  // header
-  y -= 14;
-  text("CALIFORNIA MOBILITY", { size: 9, f: bold, color: brand });
-  y -= 24;
-  text(form.title, { size: 20, f: bold });
-  y -= 18;
-  text(`${RECORD_TYPE_LABEL[state.record.type]}: ${recordDisplayName()}  (ID ${state.record.id})`, { size: 10, color: muted });
-  y -= 12;
-  page.drawLine({ start: { x: M, y }, end: { x: W - M, y }, thickness: 1, color: rule });
-
-  // sections
-  form.sections.forEach((section) => {
-    ensure(40);
-    y -= 26;
-    text(section.title.toUpperCase(), { size: 9, f: bold, color: brand });
-    y -= 4;
-
-    section.fields.forEach((field) => {
-      const value = state.values[field.key];
-      if (field.type === "checklist") {
-        ensure(22);
-        y -= 16;
-        text(field.label, { size: 8.5, f: bold, color: muted });
-        field.options.forEach((option) => {
-          const ticked = Array.isArray(value) && value.includes(option);
-          ensure(16);
-          y -= 15;
-          page.drawRectangle({ x: M, y: y - 1.5, width: 9, height: 9, borderColor: ink, borderWidth: 0.8 });
-          if (ticked) {
-            page.drawLine({ start: { x: M + 1.8, y: y + 3 }, end: { x: M + 3.8, y: y + 0.5 }, thickness: 1.3, color: ink });
-            page.drawLine({ start: { x: M + 3.8, y: y + 0.5 }, end: { x: M + 7.6, y: y + 6.2 }, thickness: 1.3, color: ink });
-          }
-          text(option, { x: M + 15, size: 10, color: ticked ? ink : muted });
-        });
-        return;
-      }
-      const shown = displayValue(field, value);
-      ensure(30);
-      y -= 16;
-      text(field.label, { size: 8.5, f: bold, color: muted });
-      paragraph(shown || "-", { size: 10.5, color: shown ? ink : muted });
-    });
-  });
-
-  // notes
-  const notes = state.notes.trim();
-  // The voice note summary is already part of the notes text.
-  if (notes) {
-    ensure(40);
-    y -= 26;
-    text("NOTES", { size: 9, f: bold, color: brand });
-    y -= 4;
-    ensure(30);
-    y -= 16;
-    text("Technician notes", { size: 8.5, f: bold, color: muted });
-    paragraph(notes, { size: 10.5 });
+// Fetched once at load (so a tech who loses signal later still gets it) and
+// again at PDF time if that failed. A missing logo only means a text header,
+// never a failed PDF.
+let logoBytesPromise = null;
+function loadLogoBytes() {
+  if (!logoBytesPromise) {
+    logoBytesPromise = fetch("./assets/california-mobility-logo.png")
+      .then((r) => (r.ok ? r.arrayBuffer() : null))
+      .catch(() => null)
+      .then((bytes) => {
+        if (!bytes) logoBytesPromise = null;
+        return bytes;
+      });
   }
+  return logoBytesPromise;
+}
+loadLogoBytes();
 
-  // signature block, kept together on one page
-  const sigImage = await doc.embedPng(state.signatureDataUrl);
-  const sigW = 240;
-  const sigH = Math.min(90, (sigImage.height / sigImage.width) * sigW);
-  ensure(sigH + 110);
-  y -= 30;
-  text("CUSTOMER SIGNATURE", { size: 9, f: bold, color: brand });
-  y -= 10 + sigH;
-  page.drawImage(sigImage, { x: M, y, width: sigW, height: sigH });
-  y -= 6;
-  page.drawLine({ start: { x: M, y }, end: { x: M + 300, y }, thickness: 0.8, color: ink });
-  y -= 14;
-  text(state.signerName.trim(), { size: 10.5, f: bold });
-  y -= 14;
-  text(`Signed ${formatSignedAt(signedAt)}`, { size: 9.5, color: muted });
-  y -= 13;
-  text(`Completed by ${state.userName || state.userEmail || ""}`, { size: 9.5, color: muted });
-
-  // page numbers
-  const pages = doc.getPages();
-  pages.forEach((p, i) => {
-    const label = `${form.title}  |  ${recordDisplayName()}  |  Page ${i + 1} of ${pages.length}`;
-    p.drawText(pdfSafe(label), { x: M, y: 28, size: 8, font, color: muted });
+// signedAt null builds the unsigned preview shown on the review page: no
+// signature image and no signed date, everything else as the real copy.
+async function buildPdf(signedAt) {
+  const form = currentForm();
+  const preview = !signedAt;
+  const photoKey = allFields().find((f) => f.type === "photos")?.key;
+  return window.CamoPdf.build({
+    kind: state.formType,
+    form,
+    values: state.values,
+    notes: noteSections().filter((n) => n.kind.customerFacing && n.text).map((n) => ({ label: n.kind.label, text: n.text })),
+    photos: photoKey ? state.photos[photoKey] || [] : [],
+    signature: {
+      pngDataUrl: preview ? null : state.signatureDataUrl,
+      name: preview ? "" : state.signerName.trim(),
+      relationship: preview ? "" : state.signerRelationship.trim(),
+      signedAtIso: preview ? null : signedAt,
+      signedAtDisplay: preview ? "" : formatSignedAt(signedAt),
+    },
+    tech: { name: state.userName || "", email: state.userEmail || "" },
+    company: window.FORM_COMPANY,
+    warranty: window.FORM_WARRANTY,
+    logoBytes: await loadLogoBytes(),
+    docTitle: `${form.title}: ${recordDisplayName()}`,
   });
+}
 
-  const bytes = await doc.save();
-  return new Blob([bytes], { type: "application/pdf" });
+// --- PDF preview on the review page ---
+// The review page shows the customer's copy itself: the unsigned PDF, built
+// by the same buildPdf() as the real one, with each page drawn to an image
+// by PDF.js (vendor/pdfjs, legacy build so older iPadOS works; loaded only
+// when the review page first opens). Images rather than live canvases
+// because render() replaces #app on every change. Safari can't be relied on
+// to show a PDF inline, which is why this doesn't use an iframe.
+
+// A page image is drawn at its shown width times the screen's pixel density
+// (sharp on a retina iPad), capped so a page stays a modest canvas for iOS.
+const PDF_PREVIEW_MAX_PX = 2000;
+const PDF_PREVIEW_MAX_CSS_WIDTH = 1000; // .app-main--review in styles.css
+
+function previewDrawWidth() {
+  const shown = Math.min(PDF_PREVIEW_MAX_CSS_WIDTH, root.clientWidth || PDF_PREVIEW_MAX_CSS_WIDTH);
+  return Math.min(PDF_PREVIEW_MAX_PX, Math.round(shown * (window.devicePixelRatio || 1)));
+}
+let pdfjsPromise = null;
+let previewRun = 0;
+
+function emptyPreview() {
+  return { status: "idle", pages: [], total: 0, pdfUrl: null, error: null }; // idle | loading | ready | error
+}
+
+function loadPdfjs() {
+  if (!pdfjsPromise) {
+    pdfjsPromise = import("./vendor/pdfjs/pdf.min.mjs")
+      .then((lib) => {
+        lib.GlobalWorkerOptions.workerSrc = new URL("./vendor/pdfjs/pdf.worker.min.mjs", document.baseURI).href;
+        return lib;
+      })
+      .catch((e) => {
+        pdfjsPromise = null;
+        throw e;
+      });
+  }
+  return pdfjsPromise;
+}
+
+function clearPreview() {
+  previewRun += 1;
+  const old = state.preview;
+  if (old) {
+    old.pages.forEach((url) => URL.revokeObjectURL(url));
+    if (old.pdfUrl) URL.revokeObjectURL(old.pdfUrl);
+  }
+  state.preview = emptyPreview();
+}
+
+function canvasToBlob(canvas) {
+  return new Promise((resolve, reject) => {
+    canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Could not draw the page"))), "image/png");
+  });
+}
+
+// Pages appear one by one as they're drawn. Only the preview's own slot in
+// the page is updated (syncPreviewDom), not the whole review page, so a
+// signature being drawn is never interrupted.
+async function buildPreview() {
+  clearPreview();
+  const run = previewRun;
+  state.preview.status = "loading";
+  render();
+  const pages = [];
+  let pdfUrl = null;
+  let loadingTask = null;
+  try {
+    const [blob, pdfjs] = await Promise.all([buildPdf(null), loadPdfjs()]);
+    if (run !== previewRun) return;
+    pdfUrl = URL.createObjectURL(blob);
+    loadingTask = pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) });
+    const pdfDoc = await loadingTask.promise;
+    const drawWidth = previewDrawWidth();
+    for (let i = 1; i <= pdfDoc.numPages; i++) {
+      const page = await pdfDoc.getPage(i);
+      const base = page.getViewport({ scale: 1 });
+      const viewport = page.getViewport({ scale: drawWidth / base.width });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.round(viewport.width);
+      canvas.height = Math.round(viewport.height);
+      await page.render({ canvas, canvasContext: canvas.getContext("2d"), viewport }).promise;
+      pages.push(URL.createObjectURL(await canvasToBlob(canvas)));
+      canvas.width = canvas.height = 0; // let iOS free the canvas memory now
+      page.cleanup();
+      if (run !== previewRun) break;
+      state.preview = { status: "loading", pages: pages.slice(), total: pdfDoc.numPages, pdfUrl, error: null };
+      syncPreviewDom();
+    }
+    if (run !== previewRun) throw new Error("stale");
+    state.preview = { status: "ready", pages, total: pages.length, pdfUrl, error: null };
+  } catch (e) {
+    pages.forEach((url) => URL.revokeObjectURL(url));
+    if (run !== previewRun) {
+      if (pdfUrl) URL.revokeObjectURL(pdfUrl);
+      return;
+    }
+    console.error(e);
+    // Keep the PDF itself if it built, so "Open full size" still works.
+    state.preview = { status: "error", pages: [], total: 0, pdfUrl, error: "Couldn't show the preview here." };
+  } finally {
+    // PDF.js 6 frees the document and its worker through the loading task.
+    if (loadingTask) loadingTask.destroy().catch(() => {});
+  }
+  syncPreviewDom();
+}
+
+// Brings #pdf-preview-slot up to date with state.preview. While pages are
+// arriving it only adds the new page images, so the ones already shown
+// aren't reloaded.
+function syncPreviewDom() {
+  const slot = document.getElementById("pdf-preview-slot");
+  if (!slot) {
+    if (state.step === "review") render();
+    return;
+  }
+  const p = state.preview || emptyPreview();
+  const box = slot.querySelector(".pdf-preview");
+  if (!box || !p.pages.length || p.status === "error") {
+    slot.innerHTML = previewHtml();
+    return;
+  }
+  const shown = box.querySelectorAll(".pdf-preview__page").length;
+  const more = box.querySelector(".pdf-preview__more");
+  p.pages.slice(shown).forEach((url, j) => {
+    const img = document.createElement("img");
+    img.className = "pdf-preview__page";
+    img.src = url;
+    img.alt = `Page ${shown + j + 1} of ${p.total}`;
+    if (more) box.insertBefore(img, more);
+    else box.appendChild(img);
+  });
+  if (p.status === "loading") {
+    if (more) more.innerHTML = previewMoreHtml(p);
+  } else {
+    if (more) more.remove();
+    if (!slot.querySelector(".pdf-preview__actions")) slot.insertAdjacentHTML("beforeend", previewActionsHtml(p));
+  }
+}
+
+function openPreviewPdf() {
+  if (state.preview.pdfUrl) window.open(state.preview.pdfUrl, "_blank");
 }
 
 // --- views ---
@@ -1166,7 +1572,7 @@ function sessionExpiredHtml() {
 
 function searchResultHtml(r) {
   return `
-    <button type="button" class="option-card" data-action="choose-record" data-id="${escapeHtml(r.id)}">
+    <button type="button" class="option-card" data-action="choose-record" data-id="${escapeHtml(r.id)}" ${state.recordLoading ? "disabled" : ""}>
       <div class="option-card__row">
         <div class="option-card__body">
           <div class="option-card__title">${escapeHtml(r.name || `Record ${r.id}`)}</div>
@@ -1178,14 +1584,9 @@ function searchResultHtml(r) {
 }
 
 function pickHtml() {
-  if (state.recordLoading) {
-    return `
-      <div class="login-card login-card--wide">
-        <h2 class="login-card__title">Completion forms</h2>
-        <div class="panel__loading"><span class="spinner" aria-hidden="true"></span>Loading the record…</div>
-      </div>
-    `;
-  }
+  // While a picked record loads, the picker stays exactly as it was (same
+  // box, same results), locked, with "Loading form…" and a spinner below.
+  const locked = state.recordLoading ? "disabled" : "";
   const trimmed = state.searchQuery.trim();
   let results = "";
   if (state.searchLoading) {
@@ -1210,15 +1611,16 @@ function pickHtml() {
           ${["deal", "ticket"].map((t) => `
             <button type="button" role="tab" aria-selected="${state.pickType === t}"
               class="segmented__btn ${state.pickType === t ? "segmented__btn--active" : ""}"
-              data-action="set-pick-type" data-type="${t}">
+              data-action="set-pick-type" data-type="${t}" ${locked}>
               ${escapeHtml(window.FORM_DEFS[FORM_FOR_RECORD_TYPE[t]].title)}
             </button>`).join("")}
         </div>
         <p class="muted-text">${escapeHtml(formTitle)} opens from a ${escapeHtml(RECORD_TYPE_LABEL[state.pickType].toLowerCase())}.</p>
         <div>
           <input type="text" id="record-search" data-action="search" ${FIELD_NO_AUTOFILL_ATTRS}
-            class="input input--block" placeholder="${placeholder}" value="${escapeHtml(state.searchQuery)}" />
+            class="input input--block" placeholder="${placeholder}" value="${escapeHtml(state.searchQuery)}" ${locked} />
           ${results}
+          ${state.recordLoading ? `<div class="panel__loading"><span class="spinner" aria-hidden="true"></span>Loading form…</div>` : ""}
         </div>
       </div>
     </div>
@@ -1247,13 +1649,37 @@ function fieldHtml(field) {
   const label = `${escapeHtml(field.label)}${field.required ? ' <span class="field__req" aria-hidden="true">*</span>' : ""}`;
   let control;
 
+  if (field.type === "photos") {
+    const photos = state.photos[field.key] || [];
+    const max = field.max || 4;
+    const inputId = `${id}-input`;
+    return `
+      <div class="field field--full ${error ? "field--error" : ""}">
+        <span class="field__label">${label}</span>
+        <div class="photo-grid">
+          ${photos.map((p, i) => `
+            <div class="photo-grid__item">
+              <img src="${p.dataUrl}" alt="Photo ${i + 1}" />
+              <button type="button" class="btn btn--muted photo-grid__remove" data-action="remove-photo" data-key="${escapeHtml(field.key)}" data-index="${i}" aria-label="Remove photo ${i + 1}">Remove</button>
+            </div>`).join("")}
+        </div>
+        ${photos.length < max ? `
+          <label class="btn btn--muted photo-add" for="${inputId}">${photos.length ? "Add another photo" : "Add photos"}</label>
+          <input type="file" id="${inputId}" class="photo-add__input" accept="image/*" multiple data-action="add-photos" data-key="${escapeHtml(field.key)}" />` : ""}
+        <p class="muted-text">${photos.length} of ${max}. Photos aren't kept on this device if the page reloads.</p>
+        ${state.photoNotice ? `<p class="form-error">${escapeHtml(state.photoNotice)}</p>` : ""}
+        ${error ? `<p class="field__error">${escapeHtml(error)}</p>` : ""}
+      </div>
+    `;
+  }
+
   if (field.type === "checklist") {
     const ticked = Array.isArray(value) ? value : [];
     control = `<div class="checklist">${field.options.map((option, i) => `
       <label class="checklist__item">
-        <input type="checkbox" data-action="toggle-check" data-key="${escapeHtml(field.key)}" data-index="${i}"
-          ${ticked.includes(option) ? "checked" : ""} />
-        <span>${escapeHtml(option)}</span>
+        <input type="checkbox" id="${id}-${i}" data-action="toggle-check" data-key="${escapeHtml(field.key)}" data-index="${i}"
+          ${ticked.includes(optionLabel(option)) ? "checked" : ""} />
+        <span>${escapeHtml(optionLabel(option))}${option.detail ? `<span class="checklist__detail">${escapeHtml(fillFormText(option.detail))}</span>` : ""}</span>
       </label>`).join("")}</div>`;
     return `
       <fieldset class="field field--full ${error ? "field--error" : ""}">
@@ -1273,9 +1699,23 @@ function fieldHtml(field) {
       ${field.options.map((o) => `<option value="${escapeHtml(o)}" ${o === value ? "selected" : ""}>${escapeHtml(o)}</option>`).join("")}
     </select>`;
   } else {
-    const type = ["date", "tel", "email"].includes(field.type) ? field.type : "text";
-    control = `<input type="${type}" ${common} class="input input--block" value="${escapeHtml(value)}" />`;
+    // Dates use the CPQ's Flatpickr calendar (see mountDatePickers), so the
+    // input stays a readonly text box holding the Y-m-d value.
+    if (field.type === "date") {
+      control = `<input type="text" readonly ${common} data-date-picker class="input input--block" value="${escapeHtml(value)}" />`;
+      return fieldWrapHtml(field, id, label, control, error);
+    }
+    const type = ["tel", "email", "number"].includes(field.type) ? field.type : "text";
+    const extra = [
+      field.placeholder ? `placeholder="${escapeHtml(field.placeholder)}"` : "",
+      field.type === "number" ? 'min="0" step="1" inputmode="numeric"' : "",
+    ].join(" ");
+    control = `<input type="${type}" ${common} ${extra} class="input input--block" value="${escapeHtml(value)}" />`;
   }
+  return fieldWrapHtml(field, id, label, control, error);
+}
+
+function fieldWrapHtml(field, id, label, control, error) {
   return `
     <div class="field ${field.half ? "field--half" : "field--full"} ${error ? "field--error" : ""}">
       <label class="field__label" for="${id}">${label}</label>
@@ -1285,8 +1725,48 @@ function fieldHtml(field) {
   `;
 }
 
-function voiceHtml() {
-  const v = state.voice;
+// Same Flatpickr setup as the CPQ's expiration date (renderExpirationDatePicker
+// in ../cpq/app.js, vendored under ../cpq/vendor/, styled by the flatpickr
+// overrides in ../cpq/styles.css): an on-brand calendar instead of the
+// unstyleable native date popup. render() replaces #app's innerHTML, so the
+// old instances are destroyed and fresh ones attached after every render.
+let datePickers = [];
+
+function mountDatePickers() {
+  datePickers.forEach((p) => p.destroy());
+  datePickers = [];
+  if (!window.flatpickr) return;
+  root.querySelectorAll("input[data-date-picker]").forEach((el) => {
+    const key = el.dataset.field;
+    const id = el.id;
+    const picker = window.flatpickr(el, {
+      dateFormat: "Y-m-d",
+      altInput: true,
+      altFormat: "M j, Y",
+      altInputClass: "input input--block",
+      defaultDate: el.value || undefined,
+      disableMobile: true,
+      onChange: (_dates, dateStr) => {
+        setFieldValue(key, dateStr);
+        const wrap = picker.altInput?.closest(".field--error");
+        if (wrap && !fieldError(allFields().find((f) => f.key === key), dateStr)) {
+          wrap.classList.remove("field--error");
+          wrap.querySelector(".field__error")?.remove();
+        }
+      },
+    });
+    // Keep the <label for> and focus restore pointing at the visible input.
+    if (picker.altInput) {
+      picker.input.removeAttribute("id");
+      picker.altInput.id = id;
+    }
+    datePickers.push(picker);
+  });
+}
+
+function voiceHtml(kind) {
+  const v = state.voices[kind];
+  const otherRecording = recordingKind && recordingKind !== kind ? noteKind(recordingKind) : null;
   let body = "";
   if (v.status === "recording") {
     body = `
@@ -1307,18 +1787,73 @@ function voiceHtml() {
       ${v.url ? `<audio class="voice__audio" controls src="${v.url}"></audio>` : `<p class="muted-text">Recording not kept on this device after a reload; its transcript is below.</p>`}
       ${v.transcript ? `<details class="voice__block"><summary class="field__label">Full transcript</summary><p>${escapeHtml(v.transcript)}</p></details>` : ""}
       <div class="voice__row">
-        <button type="button" class="btn btn--muted" data-action="start-recording">Record again</button>
-        <button type="button" class="btn btn--muted" data-action="delete-voice">Delete</button>
+        <button type="button" class="btn btn--muted" data-action="start-recording" data-kind="${kind}" ${otherRecording ? "disabled" : ""}>Record again</button>
+        <button type="button" class="btn btn--muted" data-action="delete-voice" data-kind="${kind}">Delete</button>
       </div>`;
   } else {
     body = `
       ${v.error ? `<p class="form-error">${escapeHtml(v.error)}</p>` : ""}
       <div class="voice__row">
-        <button type="button" class="btn btn--gold" data-action="start-recording">${micIcon()} Record a voice note</button>
-        ${v.status === "error" && v.blob ? `<button type="button" class="btn btn--muted" data-action="retry-transcribe">Try transcribing again</button>` : ""}
+        <button type="button" class="btn btn--gold" data-action="start-recording" data-kind="${kind}" ${otherRecording ? "disabled" : ""}>${micIcon()} Record a voice note</button>
+        ${v.status === "error" && v.blob ? `<button type="button" class="btn btn--muted" data-action="retry-transcribe" data-kind="${kind}">Try transcribing again</button>` : ""}
       </div>`;
   }
-  return `<div class="voice">${body}</div>`;
+  const busy = otherRecording && v.status !== "recording"
+    ? `<p class="muted-text">Recording in ${escapeHtml(otherRecording.tab)}. Stop it to record here.</p>`
+    : "";
+  return `<div class="voice">${body}${busy}</div>`;
+}
+
+// What a tab shows next to its label: a pulsing dot while recording, a
+// spinner while transcribing, a small dot once it has anything in it.
+function noteTabMarkHtml(key) {
+  const v = state.voices[key];
+  if (v.status === "recording") return `<span class="notes-tab__mark notes-tab__mark--rec" aria-label="recording"></span>`;
+  if (v.status === "transcribing") return `<span class="spinner notes-tab__spinner" aria-label="transcribing"></span>`;
+  if (v.status === "error") return `<span class="notes-tab__mark notes-tab__mark--error" aria-label="voice note failed"></span>`;
+  if (state.notes[key].trim() || v.status === "done") return `<span class="notes-tab__mark" aria-label="has notes"></span>`;
+  return "";
+}
+
+function eyeIcon() {
+  return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></svg>`;
+}
+
+function lockIcon() {
+  return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
+}
+
+// The notes share one panel: a tab strip, then the open note's text
+// box and voice note. One box at a time keeps the form short on a phone;
+// the marks on the tabs show which notes have something in them.
+function notesHtml() {
+  const kind = noteKind(state.notesTab);
+  return `
+    <section class="panel forms-section">
+      <h2 class="section-title">Notes</h2>
+      <div class="segmented notes-tabs" role="tablist" aria-label="Notes">
+        ${NOTE_KINDS.map((k) => `
+          <button type="button" role="tab" id="notes-tab-${k.key}" aria-controls="notes-panel" aria-selected="${k.key === kind.key}"
+            class="segmented__btn notes-tab ${k.key === kind.key ? "segmented__btn--active" : ""}"
+            data-action="set-notes-tab" data-kind="${k.key}">
+            ${k.customerFacing ? "" : lockIcon()}<span>${escapeHtml(k.tab)}</span>${noteTabMarkHtml(k.key)}
+          </button>`).join("")}
+      </div>
+      <div id="notes-panel" class="notes-panel" role="tabpanel" aria-labelledby="notes-tab-${kind.key}">
+        <div class="field field--full">
+          <div class="notes-panel__head">
+            <label class="field__label" for="field-notes-${kind.key}">${escapeHtml(kind.label)}</label>
+            <span class="notes-badge ${kind.customerFacing ? "" : "notes-badge--internal"}">
+              ${kind.customerFacing ? `${eyeIcon()} On customer's copy` : `${lockIcon()} Team only`}
+            </span>
+          </div>
+          <textarea id="field-notes-${kind.key}" data-action="set-notes" data-kind="${kind.key}" ${FIELD_NO_AUTOFILL_ATTRS}
+            class="input input--block field__textarea" rows="4" placeholder="${escapeHtml(kind.hint)}">${escapeHtml(state.notes[kind.key])}</textarea>
+        </div>
+        ${voiceHtml(kind.key)}
+      </div>
+    </section>
+  `;
 }
 
 function micIcon() {
@@ -1335,54 +1870,67 @@ function fillHtml() {
         <h2 class="section-title">${escapeHtml(section.title)}</h2>
         <div class="field-grid">${section.fields.map(fieldHtml).join("")}</div>
       </section>`).join("")}
-    <section class="panel forms-section">
-      <h2 class="section-title">Notes</h2>
-      <p class="muted-text">Type a note, record one, or both. A recording's summary is added to the notes below anything already typed, and you can edit it. Notes go on the HubSpot record with the transcript attached.</p>
-      <div class="field field--full">
-        <label class="field__label" for="field-notes">Technician notes</label>
-        <textarea id="field-notes" data-action="set-notes" ${FIELD_NO_AUTOFILL_ATTRS} class="input input--block field__textarea" rows="4">${escapeHtml(state.notes)}</textarea>
-      </div>
-      ${voiceHtml()}
-    </section>
+    ${notesHtml()}
     <div class="forms-actions">
       ${errorCount ? `<p class="form-error">${errorCount === 1 ? "1 field needs" : `${errorCount} fields need`} attention.</p>` : ""}
       <button type="button" class="btn btn--primary forms-actions__main" data-action="go-review"
-        ${state.voice.status === "transcribing" ? 'disabled title="Waiting for the voice note"' : ""}>Review and sign</button>
+        ${anyVoice((v) => v.status === "transcribing") ? 'disabled title="Waiting for the voice note"' : ""}>Review and sign</button>
     </div>
   `;
 }
 
-function reviewValueHtml(field) {
-  const value = state.values[field.key];
-  if (field.type === "checklist") {
-    const ticked = Array.isArray(value) ? value : [];
-    return `<ul class="review__checklist">${field.options.map((o) => `
-      <li class="${ticked.includes(o) ? "is-done" : ""}">${ticked.includes(o) ? "&#10003;" : "&#9744;"} ${escapeHtml(o)}</li>`).join("")}</ul>`;
+function previewMoreHtml(p) {
+  return `<span class="spinner" aria-hidden="true"></span>Loading page ${p.pages.length + 1} of ${p.total}…`;
+}
+
+function previewActionsHtml(p) {
+  return p.pdfUrl
+    ? `<div class="voice__row pdf-preview__actions"><button type="button" class="btn btn--muted" data-action="open-preview-pdf">Open full size</button></div>`
+    : "";
+}
+
+// The inside of #pdf-preview-slot; see syncPreviewDom for live updates.
+function previewHtml() {
+  const p = state.preview || emptyPreview();
+  if (p.pages.length) {
+    return `
+      <div class="pdf-preview">${p.pages.map((url, i) => `
+        <img class="pdf-preview__page" src="${url}" alt="Page ${i + 1} of ${p.total}" />`).join("")}
+        ${p.status === "loading" ? `<div class="panel__loading pdf-preview__more">${previewMoreHtml(p)}</div>` : ""}
+      </div>
+      ${p.status === "loading" ? "" : previewActionsHtml(p)}`;
   }
-  const shown = displayValue(field, value);
-  return shown ? `<div class="review__value">${escapeHtml(shown)}</div>` : `<div class="review__value review__value--empty">Not filled in</div>`;
+  if (p.status === "error") {
+    return `
+      <p class="form-error">${escapeHtml(p.error)}</p>
+      ${p.pdfUrl ? previewActionsHtml(p) : `<button type="button" class="btn btn--muted" data-action="retry-preview">Try again</button>`}`;
+  }
+  return `<div class="panel__loading pdf-preview__loading"><span class="spinner" aria-hidden="true"></span>Building the preview…</div>`;
 }
 
 function reviewHtml() {
   const form = currentForm();
   const e = state.reviewErrors;
+  const internalNotes = noteSections().filter((n) => !n.kind.customerFacing && n.text);
   const locked = state.submitting || !!state.pdfBlob;
   return `
     ${recordBannerHtml()}
     <section class="panel forms-section review">
       <h2 class="section-title">${escapeHtml(form.title)}</h2>
-      ${form.sections.map((section) => `
-        <h3 class="review__section">${escapeHtml(section.title)}</h3>
-        <dl class="review__grid">${section.fields.map((f) => `
-          <div class="review__item ${f.type === "checklist" || f.type === "textarea" ? "review__item--full" : ""}">
-            <dt>${escapeHtml(f.label)}</dt><dd>${reviewValueHtml(f)}</dd>
-          </div>`).join("")}</dl>`).join("")}
-      ${state.notes.trim() ? `
-        <h3 class="review__section">Notes</h3>
-        <dl class="review__grid">
-          <div class="review__item review__item--full"><dt>Technician notes</dt><dd><div class="review__value">${escapeHtml(state.notes.trim())}</div></dd></div>
-        </dl>` : ""}
-      <button type="button" class="btn btn--muted" data-action="back-to-form" ${locked ? "disabled" : ""}>Edit the form</button>
+      <p class="muted-text">This is the customer's copy. The signature and the date are added when you confirm.</p>
+      <div id="pdf-preview-slot" class="pdf-preview-slot">${previewHtml()}</div>
+      ${internalNotes.length ? `
+        <div class="review__internal">
+          ${internalNotes.map((n) => `
+            <div class="review__internal-head">
+              <span class="field__label">${escapeHtml(n.kind.label)}</span>
+              <span class="notes-badge notes-badge--internal">${lockIcon()} Team only, not on the PDF</span>
+            </div>
+            <div class="review__value">${escapeHtml(n.text)}</div>`).join("")}
+        </div>` : ""}
+      <div class="voice__row">
+        <button type="button" class="btn btn--muted" data-action="back-to-form" ${locked ? "disabled" : ""}>Edit the form</button>
+      </div>
     </section>
 
     <section class="panel forms-section">
@@ -1405,6 +1953,11 @@ function reviewHtml() {
           ${e.signerName ? `<p class="field__error">${escapeHtml(e.signerName)}</p>` : ""}
         </div>
         <div class="field field--half">
+          <label class="field__label" for="signer-relationship">Relationship to customer (if not the customer)</label>
+          <input type="text" id="signer-relationship" data-action="set-relationship" ${FIELD_NO_AUTOFILL_ATTRS} class="input input--block"
+            value="${escapeHtml(state.signerRelationship)}" ${locked ? "disabled" : ""} />
+        </div>
+        <div class="field field--half">
           <span class="field__label">Date and time</span>
           <div class="review__value review__value--empty">Stamped when you confirm</div>
         </div>
@@ -1414,7 +1967,7 @@ function reviewHtml() {
     <section class="panel forms-section">
       <h2 class="section-title">Copy to the customer</h2>
       <label class="checklist__item">
-        <input type="checkbox" data-action="toggle-email" ${state.emailCustomer ? "checked" : ""} ${locked ? "disabled" : ""} />
+        <input type="checkbox" id="email-customer-toggle" data-action="toggle-email" ${state.emailCustomer ? "checked" : ""} ${locked ? "disabled" : ""} />
         <span>Email the signed copy to the customer</span>
       </label>
       ${state.emailCustomer ? `
@@ -1438,6 +1991,7 @@ function reviewHtml() {
 
 function doneHtml() {
   const r = state.result || {};
+  const recordUrl = hubspotRecordUrl(state.record.type, state.record.id);
   const dryRun = r.dry_run !== false;
   const files = Array.isArray(r.files) ? r.files : [];
   return `
@@ -1454,6 +2008,7 @@ function doneHtml() {
         ${r.note_preview ? `<div class="field__label">HubSpot note</div><div class="note-preview">${r.note_preview}</div>` : ""}
       ` : ""}
       <div class="stack-3 forms-done-actions">
+        ${recordUrl ? `<a href="${escapeHtml(recordUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn--muted btn--block">Open the ${escapeHtml(RECORD_TYPE_LABEL[state.record.type].toLowerCase())} in HubSpot</a>` : ""}
         <button type="button" class="btn btn--muted btn--block" data-action="download-again">Download the PDF again</button>
         <button type="button" class="btn btn--primary btn--block" data-action="start-another">Start another form</button>
       </div>
@@ -1495,6 +2050,7 @@ function headerUserMenuHtml() {
 
 const root = document.getElementById("app");
 const headerUserMenuEl = document.getElementById("header-user-menu");
+const devBypassBannerEl = document.getElementById("dev-bypass-banner");
 
 function captureFocus() {
   const el = document.activeElement;
@@ -1523,10 +2079,14 @@ function restoreFocus(saved) {
 function render() {
   const focus = captureFocus();
   root.innerHTML = appHtml();
+  root.classList.toggle("app-main--review", state.authed && state.step === "review");
   headerUserMenuEl.innerHTML = headerUserMenuHtml();
+  devBypassBannerEl.style.display = state.devBypass ? "block" : "none";
+  devBypassBannerEl.textContent = state.devBypass ? "Local dev: Google SSO bypassed via ../cpq/dev-auth.local.js." : "";
   restoreFocus(focus);
   CamoAuth.renderButton(document.getElementById("google-signin-button"));
   mountSignaturePad();
+  mountDatePickers();
 }
 
 // --- events ---
@@ -1546,11 +2106,14 @@ root.addEventListener("input", (e) => {
       setSearchQuery(t.value);
       break;
     case "set-notes":
-      state.notes = t.value;
+      state.notes[t.dataset.kind] = t.value;
       saveDraftSoon();
       break;
     case "set-signer":
       state.signerName = t.value;
+      break;
+    case "set-relationship":
+      state.signerRelationship = t.value;
       break;
     case "set-customer-email":
       state.customerEmail = t.value;
@@ -1562,11 +2125,19 @@ root.addEventListener("change", (e) => {
   const t = e.target;
   if (t.dataset.action === "toggle-check") {
     const field = allFields().find((f) => f.key === t.dataset.key);
-    if (field) toggleChecklistItem(field.key, field.options[Number(t.dataset.index)]);
+    if (field) toggleChecklistItem(field.key, optionLabel(field.options[Number(t.dataset.index)]));
+    // Safari doesn't focus a checkbox on click, so render() has nothing to
+    // restore; focus the new copy of it so Tab carries on to the next box.
+    document.getElementById(t.id)?.focus({ preventScroll: true });
+  } else if (t.dataset.action === "add-photos") {
+    const files = [...(t.files || [])];
+    t.value = "";
+    if (files.length) addPhotos(t.dataset.key, files);
   } else if (t.dataset.action === "toggle-email") {
     state.emailCustomer = t.checked;
     if (t.checked && !state.customerEmail) state.customerEmail = state.values.customer_email || "";
     render();
+    document.getElementById(t.id)?.focus({ preventScroll: true });
   }
 });
 
@@ -1596,8 +2167,12 @@ document.addEventListener("click", (e) => {
     case "change-record":
       changeRecord();
       break;
+    case "set-notes-tab":
+      state.notesTab = el.dataset.kind;
+      render();
+      break;
     case "start-recording":
-      startRecording();
+      startRecording(el.dataset.kind);
       break;
     case "stop-recording":
       stopRecording();
@@ -1609,16 +2184,25 @@ document.addEventListener("click", (e) => {
       cancelRecording();
       break;
     case "retry-transcribe":
-      transcribe();
+      transcribe(el.dataset.kind);
       break;
     case "delete-voice":
-      deleteVoiceNote();
+      deleteVoiceNote(el.dataset.kind);
       break;
     case "go-review":
       goToReview();
       break;
+    case "retry-preview":
+      buildPreview();
+      break;
+    case "open-preview-pdf":
+      openPreviewPdf();
+      break;
     case "back-to-form":
       backToForm();
+      break;
+    case "remove-photo":
+      removePhoto(el.dataset.key, Number(el.dataset.index));
       break;
     case "clear-signature":
       clearSignature();
@@ -1639,24 +2223,46 @@ document.addEventListener("click", (e) => {
 
 render();
 
-CamoAuth.boot({
-  sessionStore,
-  onCredential: (idToken, isReplay) => {
-    if (isReplay) {
-      state.checkingSession = true;
+function bootGoogleAuth() {
+  CamoAuth.boot({
+    sessionStore,
+    onCredential: (idToken, isReplay) => {
+      if (isReplay) {
+        state.checkingSession = true;
+        render();
+      }
+      authenticate(idToken, isReplay);
+    },
+    onLoadError: (message) => {
+      state.authError = message;
       render();
-    }
-    authenticate(idToken, isReplay);
-  },
-  onLoadError: (message) => {
-    state.authError = message;
-    render();
-  },
-  onReady: () => render(),
-});
+    },
+    onReady: () => render(),
+  });
+}
 
+// See "local dev auth bypass" above: on a candidate host, try the local dev
+// config before ever touching Google. Without it (or without a password),
+// fall straight back to the normal Google boot.
+if (DEV_BYPASS_CANDIDATE) {
+  state.checkingSession = true;
+  render();
+  loadDevAuthConfig().then((config) => {
+    if (config && config.password) {
+      authenticateWithDevBypass(config.password);
+    } else {
+      state.checkingSession = false;
+      render();
+      bootGoogleAuth();
+    }
+  });
+} else {
+  bootGoogleAuth();
+}
+
+// Skipped for the local dev bypass, which has no Google token to re-check.
 CamoAuth.watchResume({
-  isActive: () => state.authed,
+  isActive: () => state.authed && !state.devBypass,
   sessionStore,
   check: (idToken) => api("lookup", { query: { fetch: "ping" }, idToken }),
 });

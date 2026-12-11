@@ -1,77 +1,215 @@
-// The two completion forms, as data. app.js renders the form, the review
-// page and the PDF from this, so changing a form means editing only this file.
+// The two completion forms, as data. app.js renders the form and the review
+// page from this, and pdf.js lays the PDF out like California Mobility's
+// "Installation Package" and "Service Package" templates (Private versions,
+// received 2026-12-10).
 //
-// PLACEHOLDER FIELDS: these are a reasonable first guess, to be replaced by
-// the fields on California Mobility's current install and service
-// completion forms once those arrive (see HANDOFF.md).
+// The PDF is laid out by field KEY, not generically, so a field pdf.js prints
+// must keep its key. Keys pdf.js reads:
+//   both:     customer_name, customer_phone, customer_email, street, city,
+//             state, zip, product, manufacturer, serial_numbers, job_date,
+//             technician, warranty_registration, warranty_confirmation,
+//             warranty_term_<component key> (see FORM_WARRANTY)
+//   install:  stairlift_type, remotes_provided, install_verification,
+//             customer_checklist
+//   service:  warranty_start, warranty_coverage, reported_issue, cause,
+//             work_performed, result, follow_up, unit_status
+// A new field with any other key shows on the form, the review page and in
+// the submit payload, but not on the PDF until pdf.js places it.
+//
+// NO PHI: the Kaiser templates ask for a Kaiser MRN / member ID, a referral or
+// authorization number and an HCPCS code per patient. Those are deliberately
+// not collected here (see HANDOFF.md, "PHI").
 //
 // Each form:
-//   title       shown on the form, review page and PDF
+//   title       shown on the form and review page
 //   recordType  "deal" or "ticket", the HubSpot record the form opens from
 //   sections    [{ title, fields: [...] }]
 //
 // Each field:
 //   key         unique within the form, used in the submit payload
 //   label
-//   type        "text" | "textarea" | "date" | "select" | "checklist" | "tel" | "email"
-//   options     for "select" and "checklist": list of strings
+//   type        "text" | "textarea" | "date" | "select" | "checklist" | "tel" |
+//               "email" | "number" | "photos"
+//   options     for "select" and "checklist": strings, or for a checklist
+//               { label, detail, pdfLabel } where detail is the small print
+//               under the item and pdfLabel replaces the label on the PDF.
+//               Text may use {atServicePhone} (" at <phone>", or nothing while
+//               FORM_COMPANY.servicePhone is blank), {warrantyPage}, {signoffPage}.
 //   required    true to block review until it's filled in (a checklist is
-//               "filled in" once every item is ticked)
+//               "filled in" once every item is ticked, photos once there's one)
 //   prefill     where the starting value comes from, any of:
 //                 "record.<property>"    the deal's or ticket's HubSpot property
 //                 "contact.<property>"   the first associated contact
 //                 "company.<property>"   the first associated company
 //                 "$today"               today's date (yyyy-mm-dd)
 //                 "$user"                the signed-in person's name
+//                 "$product"             the deal's stairlift_model, readable
+//                                        ("Bruno_Elite_CRE_2110_E" ->
+//                                        "Bruno Elite CRE 2110 E")
+//                 "$manufacturer"        the first word of that ("Bruno")
+//                 "$stairliftType"       Straight or Curved, from keywords in
+//                                        that product name, see
+//                                        FORM_STAIRLIFT_TYPE_KEYWORDS; blank
+//                                        when none match
+//                 "$remotes"             how many remotes are on the deal's
+//                                        line items (lines whose SKU contains
+//                                        "remote", quantities summed); "0"
+//                                        when it has line items but no
+//                                        remote, blank when it has none
+//                 "$warrantyTerm:<key>"  the term for that component from
+//                                        FORM_WARRANTY.termsByManufacturer
 //               or an array of those, joined with a space (blank parts skipped).
 //               The value stays editable either way.
 //   half        true to sit side by side with the next half field on wide screens
+//   placeholder optional input placeholder
+//   max         for "photos": how many (the PDF has room for 4)
+
+// Company details printed on every PDF.
+window.FORM_COMPANY = {
+  legalName: "California Mobility Inc.",
+  website: "www.camobility.com",
+  footerNote: "Retain for warranty and service records.",
+  // UNCONFIRMED: the templates leave this as "[phone number]". Until it's set
+  // the PDF leaves the Service Phone box empty and words the warranty claim
+  // and future-service lines without a number.
+  servicePhone: "",
+  acknowledgment: {
+    install:
+      "I have inspected the work completed by California Mobility Inc. and I am satisfied with the installation. The stairlift listed below was delivered and installed at the address shown, and the technician explained its operation, maintenance and safety features. I have been given the contact information for questions, repairs and warranty issues, and I received the operator's manual for the stairlift.",
+    service:
+      "I confirm that California Mobility Inc. performed the service summarized above on the stairlift listed below, at the address and on the date shown, and that the stairlift was left in the condition indicated.",
+  },
+};
+
+// Product name keywords for the "$stairliftType" prefill, checked in order,
+// first match wins. Case and spacing don't matter ("Flow_X", "FlowX" and
+// "flow x" all match "flowx"). Short codes like SRE/CRE must be a whole word
+// of the product name, so "SRE" doesn't match inside a longer word. Each type
+// must be one of the stairlift_type field's options.
+window.FORM_STAIRLIFT_TYPE_KEYWORDS = [
+  { keyword: "SRE", type: "Straight" },
+  { keyword: "CRE", type: "Curved" },
+  { keyword: "FlowX", type: "Curved" },
+  { keyword: "HomeGlide", type: "Straight" },
+];
+
+// The warranty page. Terms are years ("1", "5") or "Lifetime".
+window.FORM_WARRANTY = {
+  components: [
+    { key: "motor", label: "Motor and gearbox", coveredBy: "Manufacturer" },
+    { key: "rail", label: "Rail", coveredBy: "Manufacturer" },
+    { key: "electronics", label: "Electronics and controls", coveredBy: "Manufacturer" },
+    { key: "batteries", label: "Batteries", coveredBy: "Manufacturer" },
+    { key: "rollers", label: "Rollers and wear parts", coveredBy: "Manufacturer" },
+    { key: "labor", label: "Labor on covered repairs", coveredBy: "California Mobility" },
+    { key: "service_calls", label: "Service calls / trip charges", coveredBy: "California Mobility" },
+  ],
+  // UNCONFIRMED: default terms per manufacturer, keyed by the manufacturer
+  // name as it's prefilled ("Bruno"), e.g. { Bruno: { motor: "Lifetime" } }.
+  // Empty until California Mobility confirms them; the tech types the terms.
+  termsByManufacturer: {},
+  exclusions: [
+    "Damage caused by user error or misuse (voids the warranty)",
+    "Service trips, batteries and parts after the warranty period expires",
+  ],
+  claimNote: "Have your product's serial number and installation date ready.",
+  manufacturerNote: "Manufacturer coverage is subject to the manufacturer's verification, product registration and warranty terms.",
+};
+
+function warrantyFields() {
+  return window.FORM_WARRANTY.components.map((c) => ({
+    key: `warranty_term_${c.key}`,
+    label: `${c.label} (${c.coveredBy})`,
+    type: "text",
+    half: true,
+    placeholder: "Years, or Lifetime",
+    prefill: `$warrantyTerm:${c.key}`,
+  }));
+}
+
+function customerFields(addressLabel) {
+  return [
+    { key: "customer_name", label: "Customer name", type: "text", required: true, prefill: ["contact.firstname", "contact.lastname"], half: true },
+    { key: "customer_phone", label: "Customer phone", type: "tel", prefill: "contact.phone", half: true },
+    { key: "customer_email", label: "Customer email", type: "email", prefill: "contact.email" },
+    { key: "street", label: addressLabel, type: "text", required: true, prefill: "contact.address" },
+    { key: "city", label: "City", type: "text", required: true, prefill: "contact.city", half: true },
+    { key: "state", label: "State", type: "text", prefill: "contact.state", half: true },
+    { key: "zip", label: "ZIP", type: "text", required: true, prefill: "contact.zip", half: true },
+  ];
+}
 
 window.FORM_DEFS = {
   install: {
     title: "Install Completed",
     recordType: "deal",
     sections: [
+      { title: "Customer & installation", fields: customerFields("Installation address") },
       {
-        title: "Customer",
+        title: "Stairlift",
         fields: [
-          { key: "customer_name", label: "Customer name", type: "text", required: true, prefill: ["contact.firstname", "contact.lastname"], half: true },
-          { key: "customer_phone", label: "Phone", type: "tel", prefill: "contact.phone", half: true },
-          { key: "customer_email", label: "Email", type: "email", prefill: "contact.email" },
-          { key: "install_street", label: "Install address", type: "text", required: true, prefill: "contact.address" },
-          { key: "install_city", label: "City", type: "text", required: true, prefill: "contact.city", half: true },
-          { key: "install_zip", label: "ZIP", type: "text", required: true, prefill: "contact.zip", half: true },
+          { key: "product", label: "Product", type: "text", required: true, prefill: "$product" },
+          { key: "manufacturer", label: "Manufacturer", type: "text", required: true, prefill: "$manufacturer", half: true },
+          { key: "serial_numbers", label: "Serial numbers", type: "text", required: true, prefill: "record.serial_numbers", half: true },
+          { key: "stairlift_type", label: "Stairlift type", type: "select", required: true, options: ["Straight", "Curved", "Outdoor"], prefill: "$stairliftType", half: true },
+          { key: "remotes_provided", label: "Remotes provided", type: "number", prefill: "$remotes", half: true },
+          { key: "job_date", label: "Date of installation", type: "date", required: true, prefill: "$today", half: true },
+          { key: "technician", label: "Technician", type: "text", required: true, prefill: "$user", half: true },
         ],
       },
       {
-        title: "Install",
+        title: "Warranty",
         fields: [
-          { key: "deal_name", label: "Deal", type: "text", prefill: "record.dealname" },
-          { key: "stairlift_model", label: "Stairlift model", type: "text", required: true, prefill: "record.stairlift_model" },
-          { key: "install_date", label: "Install date", type: "date", required: true, prefill: "$today", half: true },
-          { key: "installer", label: "Installer", type: "text", required: true, prefill: "$user", half: true },
-          { key: "serial_number", label: "Serial number", type: "text", required: true, half: true },
-          { key: "rail_length", label: "Rail length", type: "text", half: true },
+          { key: "warranty_registration", label: "Manufacturer warranty registration", type: "select", options: ["Registered by CMI", "Customer to register"], half: true },
+          { key: "warranty_confirmation", label: "Registration confirmation #", type: "text", half: true },
+          ...warrantyFields(),
         ],
       },
       {
-        title: "Checks",
+        // One section on the form. The PDF still splits it like the template:
+        // the on-site checks go on the report page, the customer review on
+        // the sign-off page.
+        title: "Verification & customer review",
         fields: [
           {
-            key: "install_checklist",
-            label: "Completed on site",
+            key: "install_verification",
+            label: "Checked on site",
             type: "checklist",
             required: true,
             options: [
-              "Rail secured to the stairs",
-              "Charger tested",
-              "Safety edges tested",
-              "Remote controls paired",
-              "Customer trained on use",
-              "Work area cleaned",
+              { label: "Stairlift run full length of rail, up and down, with no faults" },
+              { label: "Seat swivel, seatbelt and footrest / carriage safety sensors tested" },
+              { label: "Stairlift charging at its charge point(s)" },
+            ],
+            // PDF only: the template's 4th item, ticked when every
+            // customer_checklist item is ticked, so the tech never ticks it twice.
+            pdfSummary: {
+              label: "Customer trained on operation, charging and safety (see page {signoffPage})",
+              tickedWhenAll: "customer_checklist",
+            },
+          },
+          {
+            key: "customer_checklist",
+            label: "Reviewed with the customer",
+            type: "checklist",
+            required: true,
+            options: [
+              { label: "Stairlift operation", detail: "Riding up and down, swiveling the seat at the top, seatbelt use, and the remote controls." },
+              { label: "Maintenance & cleaning", detail: "Monthly rail cleaning. I am responsible for cleaning the rail and carriage." },
+              { label: "Power outage protocol", detail: "How to turn the unit off during an outage. Batteries will not charge without power, and an extended power-off may require battery replacement." },
+              { label: "Charging position", detail: "Where the stairlift must be parked to charge." },
+              { label: "Safety features", detail: "Safety sensors on the footrest and motor (HomeGlide only), seat swivel safety feature and seatbelt were demonstrated and confirmed working." },
+              { label: "Warranty coverage", detail: "Reviewed the warranty coverage on page {warrantyPage}: what the manufacturer covers, what California Mobility covers, and what is not covered." },
+              { label: "Fees after warranty", detail: "There may be fees for service trips, batteries or other parts once the warranty period has expired." },
+              { label: "Future service", detail: "For any future service needs, contact California Mobility{atServicePhone}." },
             ],
           },
-          { key: "customer_comments", label: "Customer comments", type: "textarea" },
+        ],
+      },
+      {
+        title: "Photos",
+        fields: [
+          { key: "photos", label: "Installed stairlift, landings, power supply, serial label", type: "photos", max: 4 },
         ],
       },
     ],
@@ -81,41 +219,45 @@ window.FORM_DEFS = {
     title: "Service Completed",
     recordType: "ticket",
     sections: [
+      { title: "Customer & service", fields: customerFields("Service address") },
       {
-        title: "Customer",
+        title: "Stairlift",
         fields: [
-          { key: "customer_name", label: "Customer name", type: "text", required: true, prefill: ["contact.firstname", "contact.lastname"], half: true },
-          { key: "customer_phone", label: "Phone", type: "tel", prefill: "contact.phone", half: true },
-          { key: "customer_email", label: "Email", type: "email", prefill: "contact.email" },
-          { key: "service_street", label: "Service address", type: "text", required: true, prefill: "contact.address" },
-          { key: "service_city", label: "City", type: "text", required: true, prefill: "contact.city", half: true },
-          { key: "service_zip", label: "ZIP", type: "text", required: true, prefill: "contact.zip", half: true },
+          { key: "product", label: "Product", type: "text", required: true },
+          { key: "manufacturer", label: "Manufacturer", type: "text", required: true, half: true },
+          { key: "serial_numbers", label: "Serial numbers", type: "text", required: true, half: true },
+          { key: "warranty_start", label: "Original installation date", type: "date", half: true },
+          { key: "warranty_coverage", label: "Warranty coverage", type: "select", required: true, options: ["Under Warranty", "Partial Warranty", "Out of Warranty"], half: true },
+          { key: "job_date", label: "Date of service", type: "date", required: true, prefill: "$today", half: true },
+          { key: "technician", label: "Technician", type: "text", required: true, prefill: "$user", half: true },
         ],
       },
       {
-        title: "Service call",
+        title: "Work performed / service issue",
         fields: [
-          { key: "ticket_subject", label: "Ticket", type: "text", prefill: "record.subject" },
-          { key: "ticket_number", label: "Ticket number", type: "text", prefill: "record.hs_object_id", half: true },
-          { key: "service_date", label: "Service date", type: "date", required: true, prefill: "$today", half: true },
-          { key: "technician", label: "Technician", type: "text", required: true, prefill: "$user" },
-          { key: "issue_reported", label: "Issue reported", type: "textarea", prefill: "record.content" },
+          { key: "reported_issue", label: "Reported issue", type: "textarea", required: true, prefill: "record.content" },
+          { key: "cause", label: "Cause", type: "textarea" },
           { key: "work_performed", label: "Work performed", type: "textarea", required: true },
-          { key: "parts_used", label: "Parts used", type: "textarea" },
-          { key: "outcome", label: "Outcome", type: "select", required: true, options: ["Resolved", "Follow-up needed", "Parts on order"] },
+          { key: "result", label: "Result", type: "textarea", required: true },
+          { key: "follow_up", label: "Follow-up", type: "textarea" },
+          {
+            key: "unit_status",
+            label: "Unit status at completion",
+            type: "checklist",
+            options: [
+              { label: "Stairlift fully operational" },
+              { label: "Follow-up visit required" },
+              { label: "Customer action required (see Follow-up)" },
+            ],
+          },
         ],
       },
       {
-        title: "Checks",
+        title: "Warranty",
         fields: [
-          {
-            key: "service_checklist",
-            label: "Completed on site",
-            type: "checklist",
-            required: true,
-            options: ["Safety test passed", "Customer shown the fix"],
-          },
-          { key: "customer_comments", label: "Customer comments", type: "textarea" },
+          { key: "warranty_registration", label: "Manufacturer warranty registration", type: "select", options: ["Registered by CMI", "Customer to register"], half: true },
+          { key: "warranty_confirmation", label: "Registration confirmation #", type: "text", half: true },
+          ...warrantyFields(),
         ],
       },
     ],
