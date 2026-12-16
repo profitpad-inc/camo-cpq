@@ -52,10 +52,10 @@
 //                                        that product name, see
 //                                        FORM_STAIRLIFT_TYPE_KEYWORDS; blank
 //                                        when none match
-//                 "$remotes"             FORM_REMOTES_INCLUDED plus any add-on
-//                                        remotes on the deal's line items
-//                                        (lines whose SKU contains "remote",
-//                                        quantities summed); just the
+//                 "$remotes"             from the deal's line items:
+//                                        FORM_REMOTES_INCLUDED per stairlift
+//                                        plus every add-on remote, see
+//                                        FORM_REMOTES below; just the
 //                                        included count when it has none
 //                 "$warrantyTerm:<key>"  the term for that component from
 //                                        FORM_WARRANTY.termsByManufacturer
@@ -105,6 +105,27 @@ window.FORM_MANUFACTURER_KEYWORDS = [
 // Remotes that come with every stairlift, before any add-on remotes on the
 // deal (confirmed with Dominic for both Bruno and Access BDD, 2026-12-16).
 window.FORM_REMOTES_INCLUDED = 2;
+
+// How the "$remotes" prefill reads the deal's line items (each { sku, name,
+// quantity }; identical CPQ lines arrive merged, so quantity can be 2+).
+// Example: "SRE 5000 ... Stairlift" x2 and "2 Keyed Remote Controls" x2 is
+// 2 x 2 included + 2 x 2 add-on = 8.
+window.FORM_REMOTES = {
+  // A line is a stairlift when its SKU matches one of these. Bruno stairlift
+  // SKUs are the only ones whose last part starts with indoor-/outdoor-
+  // ("bruno--sre-5000--indoor-straight", "bruno--cre-2110--indoor-turn-90");
+  // Access ones are checked by model. Add a pattern for a new product line.
+  stairliftSku: [
+    /^bruno--[^-]+(-[^-]+)*--(indoor|outdoor)-/i,
+    /^access--flowx--\d+$/i,
+    /^access--homeglide--/i,
+  ],
+  // A line is an add-on remote when its name matches `remote` and not
+  // `notRemote` (so "Remote Wall Mounting Kit" doesn't count). Each one holds
+  // the number its name starts with ("2 Keyed Remote Controls" = 2), else 1.
+  remote: /remote control/i,
+  notRemote: /mounting|repeater/i,
+};
 
 // The warranty page. Terms are years ("1", "5") or "Lifetime".
 window.FORM_WARRANTY = {

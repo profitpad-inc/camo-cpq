@@ -540,15 +540,25 @@ function manufacturerFromProduct() {
 }
 
 // Every stairlift (Bruno and Access BDD) comes with FORM_REMOTES_INCLUDED
-// remotes; add-on remotes on the deal's line items (every line whose SKU
-// contains "remote", any case, quantities summed) come on top. With no line
-// items, or when they couldn't be read, it's just the included count.
+// remotes, and add-on remote lines come on top, each worth the number its
+// name starts with ("2 Keyed Remote Controls") times its quantity. See
+// FORM_REMOTES in fields.js. With no line items, or none recognized as a
+// stairlift, it counts one stairlift.
 function remotesFromLineItems() {
+  const cfg = window.FORM_REMOTES || {};
   const included = Number(window.FORM_REMOTES_INCLUDED) || 0;
-  const addOns = (state.lineItems || [])
-    .filter((li) => /remote/i.test(li.sku || ""))
-    .reduce((sum, li) => sum + (Number(li.quantity) || 0), 0);
-  return String(included + addOns);
+  const lines = state.lineItems || [];
+  const qty = (li) => Number(li.quantity) || 0;
+  const stairlifts = lines
+    .filter((li) => (cfg.stairliftSku || []).some((re) => re.test(li.sku || "")))
+    .reduce((sum, li) => sum + qty(li), 0) || 1;
+  const addOns = lines
+    .filter((li) => cfg.remote && cfg.remote.test(li.name || "") && !(cfg.notRemote && cfg.notRemote.test(li.name || "")))
+    .reduce((sum, li) => {
+      const pack = Number((String(li.name).trim().match(/^(\d+)\s/) || [])[1]) || 1;
+      return sum + pack * qty(li);
+    }, 0);
+  return String(stairlifts * included + addOns);
 }
 
 function resolvePrefillPart(path) {
