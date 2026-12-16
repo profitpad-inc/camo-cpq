@@ -505,10 +505,15 @@ function setRecordInUrl(type, id) {
 
 // --- prefill ---
 
-// The deal's stairlift_model is a dropdown value like
-// "Bruno_Elite_CRE_2110_E"; the forms show it as words.
+// Product names come in as dropdown values like "Bruno_Elite_CRE_2110_E";
+// the forms show them as words. Only underscores change, every other
+// character is kept.
+function productWords(value) {
+  return String(value || "").replace(/_+/g, " ").replace(/\s+/g, " ").trim();
+}
+
 function dealProductWords() {
-  return String(state.record?.properties?.stairlift_model || "").replace(/_+/g, " ").trim();
+  return productWords(state.record?.properties?.stairlift_model);
 }
 
 // Straight/Curved from keywords in the product name (FORM_STAIRLIFT_TYPE_KEYWORDS
@@ -630,6 +635,9 @@ function restoreDraft() {
       if (isBlank(draftValues[k]) && !isBlank(state.values[k])) return;
       state.values[k] = draftValues[k];
     });
+    // Drafts saved before the product prefill dropped underscores still
+    // hold the raw dropdown value.
+    if (typeof state.values.product === "string") state.values.product = productWords(state.values.product);
     // Drafts from before the notes were split had one notes string and one
     // voice note; those went on the customer's copy, so they become "For
     // customer". A short-lived "customer" (Customer comments) note is folded
@@ -1676,16 +1684,19 @@ function pickHtml() {
 
 function recordBannerHtml() {
   const form = currentForm();
-  // The record ID links to its HubSpot page in a new tab.
-  const idText = escapeHtml(`${RECORD_TYPE_LABEL[state.record.type]} ID ${state.record.id}`);
+  // The record name links to its HubSpot page in a new tab; the line
+  // underneath shows the product (the record's, else the form's) and contact.
+  const nameText = escapeHtml(recordDisplayName());
   const recordUrl = hubspotRecordUrl(state.record.type, state.record.id);
-  const parts = [recordUrl ? `<a href="${escapeHtml(recordUrl)}" target="_blank" rel="noopener noreferrer">${idText}</a>` : idText];
-  if (state.contact) parts.push(escapeHtml([state.contact.firstname, state.contact.lastname].filter(Boolean).join(" ")));
+  const nameHtml = recordUrl ? `<a href="${escapeHtml(recordUrl)}" target="_blank" rel="noopener noreferrer">${nameText}</a>` : nameText;
+  const parts = [dealProductWords() || productWords(state.values.product)];
+  if (state.contact) parts.push([state.contact.firstname, state.contact.lastname].filter(Boolean).join(" "));
+  const subline = parts.filter(Boolean).join(" · ");
   return `
     <div class="deal-banner">
       <div class="deal-banner__text">
-        <strong>${escapeHtml(form.title)}</strong> for ${escapeHtml(recordDisplayName())}
-        <div class="muted-text">${parts.filter(Boolean).join(" · ")}</div>
+        <strong>${escapeHtml(form.title)}</strong> for ${nameHtml}
+        ${subline ? `<div class="muted-text">${escapeHtml(subline)}</div>` : ""}
       </div>
       ${state.step === "fill" ? `<button type="button" class="btn btn--muted deal-banner__change" data-action="change-record">Change</button>` : ""}
     </div>
