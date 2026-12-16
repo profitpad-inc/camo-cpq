@@ -900,6 +900,13 @@ const state = {
   // true only while attempting a silent Google sign-in on boot, so the login
   // form never flashes for a returning visitor; see boot section below.
   checkingGoogleSession: false,
+  // true once the Google token expired mid-use with no silent refresh (see
+  // sessionWatch near the bottom). Pricing is already loaded, so the quote
+  // keeps working; an inline card asks for a sign-in instead of a reload.
+  sessionExpired: false,
+  // shown in that card, e.g. when the account picked there isn't allowed;
+  // may hold a link, same as authError
+  sessionExpiredMessage: null,
   // true when the local dev auth bypass (see "local dev auth bypass" above)
   // signed us in instead of Google; never true in production.
   devBypass: false,
@@ -1263,6 +1270,8 @@ function signOut() {
   CamoAuth.disableAutoSelect();
   googleSession.clear();
   state.authed = false;
+  state.sessionExpired = false;
+  state.sessionExpiredMessage = null;
   state.userEmail = null;
   state.userName = null;
   state.userMenuOpen = false;
@@ -2085,6 +2094,22 @@ function loginSectionHtml() {
         }
         ${state.authError ? `<p class="form-error">${state.authError}</p>` : ""}
       </div>
+    </div>
+  `;
+}
+
+// Shown above the deal search / quote, never instead of it, so nothing on
+// screen is lost. Its button goes through CamoAuth.watchSession (the app is
+// still signed in), not authenticateWithGoogle, so pricing isn't reloaded.
+function sessionExpiredHtml() {
+  if (!state.sessionExpired) return "";
+  return `
+    <div class="session-notice" role="status">
+      <div>
+        <strong>Your sign-in expired.</strong> Sign in again to keep going. Nothing on this quote is lost.
+        ${state.sessionExpiredMessage ? `<p class="form-error">${state.sessionExpiredMessage}</p>` : ""}
+      </div>
+      <div id="google-signin-button"></div>
     </div>
   `;
 }
@@ -3205,9 +3230,10 @@ function appHtml() {
     return loginSectionHtml();
   }
   if (state.step !== "cpq") {
-    return dealSelectSectionHtml();
+    return sessionExpiredHtml() + dealSelectSectionHtml();
   }
   return `
+    ${sessionExpiredHtml()}
     ${dealBannerHtml()}
     <div class="layout-grid" id="picker-root">
       ${productSectionHtml()}
@@ -3753,23 +3779,36 @@ window.addEventListener("offline", () => {
   render();
 });
 
-// --- re-check auth when the app is resumed, not just freshly loaded ---
-// Switching away and back, minimizing/restoring the window, or backgrounding
-// and foregrounding an installed PWA (this app's manifest.json enables
-// "Add to Home Screen") often resumes the same JS execution without
-// reloading, so the products-sheet fetch that doubles as this session's live
-// auth check (see fetchProductsSheet above) would otherwise never run again.
-// CamoAuth.watchResume (../globals/google-auth.js, full explanation there)
-// re-runs just that products check on visibilitychange/pageshow, not a full
-// re-authentication, so the selected product/add-ons/deal and in-progress
-// quote are left exactly as they were. A 401/403 clears the stored session
-// and reloads into a clean sign-in screen, deliberately without
-// disableAutoSelect(), same reasoning as authenticateWithGoogle above.
-// Skipped for the local dev bypass, which has no real token to re-check.
-CamoAuth.watchResume({
+// --- keep the session alive while the app is open ---
+// Google ID tokens last about an hour. CamoAuth.watchSession
+// (../globals/google-auth.js, full explanation there) asks Google for a
+// fresh one a few minutes before that, without a click or a reload, and
+// re-runs the products check (the session's live auth check, see
+// fetchProductsSheet above) whenever the app is resumed, since switching
+// away and back or foregrounding the installed PWA often resumes the same JS
+// without reloading. The selected product/add-ons/deal and in-progress quote
+// are left exactly as they were. If the token expires with no fresh one,
+// sessionExpiredHtml() shows an inline sign-in card instead of reloading. An
+// account taken off the allowlist still clears the session and reloads into
+// a clean sign-in screen. Skipped for the local dev bypass, which has no
+// real token.
+CamoAuth.watchSession({
   isActive: () => state.authed && !state.devBypass && state.isOnline,
   sessionStore: googleSession,
   check: (idToken) => fetchProductsSheet(idToken),
+  onToken: (idToken) => {
+    const claims = CamoAuth.decodeIdTokenPayload(idToken);
+    state.userEmail = claims?.email || null;
+    state.userName = claims?.name || null;
+    state.sessionExpired = false;
+    state.sessionExpiredMessage = null;
+    render();
+  },
+  onExpired: (message) => {
+    state.sessionExpired = true;
+    state.sessionExpiredMessage = message || null;
+    render();
+  },
 });
 
 // --- boot ---

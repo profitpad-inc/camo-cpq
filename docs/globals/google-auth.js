@@ -135,6 +135,14 @@
     return !!window.google?.accounts?.id;
   }
 
+  // Set once initGoogleAuth() has run google.accounts.id.initialize().
+  let gisInitialized = false;
+  // The session watcher registered by watchSession(), see below. While its
+  // app is signed in, credentials go to it instead of the app's onCredential.
+  let activeWatcher = null;
+  // The silent refresh waiting on Google, see requestSilentToken().
+  let pendingRefresh = null;
+
   // Called once the Google Identity Services script (loaded async in the
   // app's index.html) is confirmed ready, see the load/error listeners on that
   // script tag in boot() below, which is what actually invokes this. Always
@@ -171,10 +179,24 @@
       callback: (response) => {
         // The app's own onCredential takes over the spinner from here.
         silentWait.cancel();
+        // "btn" / "btn_confirm" etc. mean the user clicked the Google button.
+        const explicit = /^btn/.test(response.select_by || "");
+        if (pendingRefresh && !explicit) {
+          pendingRefresh.finish(response.credential);
+          return;
+        }
+        // Already signed in: a session refresh, never a fresh sign-in, so
+        // the app keeps everything on screen. See watchSession below.
+        if (activeWatcher && activeWatcher.isActive()) {
+          pendingRefresh?.finish(null);
+          activeWatcher.accept(response.credential, explicit);
+          return;
+        }
         onCredential(response.credential, false);
       },
       auto_select: true,
     });
+    gisInitialized = true;
     if (attemptSilentSignIn) {
       silentWait.startTimer();
       google.accounts.id.prompt((notification) => {
@@ -355,64 +377,198 @@
     window.google?.accounts?.id?.disableAutoSelect();
   }
 
-  // --- re-check auth when the app is resumed, not just freshly loaded ---
-  // Closing a tab and reopening one to the same URL is a fresh navigation,
-  // the app's boot logic runs again from scratch, no issue there. But
-  // switching away and back, minimizing/restoring the window, or backgrounding
-  // and foregrounding an installed PWA often doesn't reload the page at all,
-  // the browser (or OS, for a PWA) just suspends and later resumes the exact
-  // same JS execution, so none of the one-time boot code runs again. That
-  // includes whatever request doubles as the session's live auth check, so a
-  // revoked account wouldn't be caught again until an actual reload happened,
-  // even while online the whole time.
-  // `visibilitychange` covers the ordinary "tab/window/app came back into
-  // view" case; `pageshow` with `persisted: true` additionally covers a
-  // same-page restore from the browser's back/forward cache specifically,
-  // which doesn't always fire visibilitychange in every browser. Either one
-  // just re-runs the app's `check(idToken)`, not a full re-authentication, so
-  // it doesn't touch anything else about the current session.
-  function watchResume({ isActive, sessionStore, check }) {
-    let revalidating = false;
+  // --- keep a signed-in session alive: silent token refresh ---
+  // Google ID tokens last about an hour and can't be made to last longer, so
+  // instead of letting the app hit a 401 mid-use, watchSession() asks Google
+  // for a fresh token shortly before the current one expires, the same
+  // auto-select one-tap the boot uses, and swaps it in without a reload.
+  //
+  // When it runs:
+  // - a check every REFRESH_CHECK_MS while the app is signed in, online and
+  //   visible; it only does anything once the stored token is within
+  //   REFRESH_LEAD_MS of its `exp`. Each token gets ONE silent attempt from
+  //   these checks, because a one-tap that can't auto-select shows Google's
+  //   account chooser, and asking again every minute would nag the user and
+  //   push Google into its prompt cooldown.
+  // - whenever the app is resumed (switching back to the tab/window/PWA, or a
+  //   back/forward cache restore), since timers in a hidden tab are throttled
+  //   or frozen. Switching away and back often resumes the same JS without a
+  //   reload, so none of the boot code runs again; the resume also re-runs
+  //   the app's `check(idToken)` so a revoked account is still caught while
+  //   the page stays open. A resume allows a fresh silent attempt.
+  //
+  // What happens to a new token:
+  // - a silent one for a different Google account than the session's is
+  //   ignored, the app never switches users without a click;
+  // - it's checked against the app's backend (`check`) first. Rejected means
+  //   the account was taken off the allowlist: clear the session and reload
+  //   into the sign-in screen, the same as before this existed. Any other
+  //   failure (network, 5xx) still keeps the token, it is a valid Google
+  //   token and the next real request re-verifies it;
+  // - otherwise it's stored in the shared session (so the other app on this
+  //   origin and other open tabs pick it up too) and handed to the app's
+  //   `onToken(idToken)`, which swaps it in and keeps everything on screen.
+  //
+  // If the token expires with no fresh one (no Google session left in this
+  // browser, auto-select blocked, the user dismissed the chooser), the
+  // session is cleared and the app's `onExpired(message?)` shows an inline
+  // "sign in again" card with the Google button, keeping the user's work.
+  // While the app is signed in, ANY credential Google returns (that card's
+  // button, or a late one-tap) comes here rather than to the app's boot-time
+  // onCredential, see the callback in initGoogleAuth. An explicit button
+  // pick may switch accounts; a rejected explicit pick calls onExpired with
+  // the backend's message instead of reloading, so work isn't lost.
+  //
+  // These are chosen values, not measured ones.
+  const REFRESH_LEAD_MS = 5 * 60 * 1000;
+  const REFRESH_CHECK_MS = 60 * 1000;
+  // How long to wait on Google for the silent token before giving up.
+  // Generous because Google's notifications can arrive late (see
+  // SILENT_SIGN_IN_WAIT_MS above) and nothing is on hold meanwhile.
+  const REFRESH_TIMEOUT_MS = 15 * 1000;
 
-    async function revalidate() {
-      if (!isActive()) return;
-      if (!navigator.onLine) return;
-      if (revalidating) return;
+  // True when the token expires within `ms` (or its `exp` can't be read).
+  function expiresWithin(idToken, ms) {
+    const exp = decodeIdTokenPayload(idToken)?.exp;
+    if (!exp) return true;
+    return exp * 1000 <= Date.now() + ms;
+  }
 
-      const storedSession = sessionStore.load();
-      if (!storedSession) return;
+  // Asks Google for a token without a click. Resolves to the token, or null
+  // when Google declines, skips or doesn't answer in time. Only one at a time.
+  function requestSilentToken() {
+    if (!gisInitialized || !gisReady()) return Promise.resolve(null);
+    if (pendingRefresh) return pendingRefresh.promise;
+    let resolve;
+    const promise = new Promise((r) => (resolve = r));
+    const timer = setTimeout(() => finish(null), REFRESH_TIMEOUT_MS);
+    function finish(token) {
+      if (pendingRefresh?.promise !== promise) return;
+      clearTimeout(timer);
+      pendingRefresh = null;
+      resolve(token);
+    }
+    pendingRefresh = { promise, finish };
+    google.accounts.id.prompt((notification) => {
+      if (notification.isDismissedMoment?.()) {
+        if (notification.getDismissedReason?.() !== "credential_returned") finish(null);
+      } else if (notification.isSkippedMoment?.()) {
+        finish(null);
+      }
+    });
+    return promise;
+  }
 
-      revalidating = true;
+  function watchSession({ isActive, sessionStore, check, onToken, onExpired }) {
+    let running = false;
+    // The token this tab last knew about, to notice one another tab stored.
+    let knownToken = null;
+    let knownEmail = null;
+    // The token a silent refresh was already tried for, see above.
+    let attemptedFor = null;
+
+    // Verifies a fresh token and swaps it in. True when it was accepted.
+    async function apply(token, { explicit = false, expectedEmail = knownEmail } = {}) {
+      const claims = decodeIdTokenPayload(token);
+      if (!explicit && expectedEmail && claims?.email !== expectedEmail) return false;
       try {
-        await check(storedSession.idToken);
+        await check(token);
       } catch (e) {
         if (e && e.code === "unauthorized") {
-          // Same handling as a rejected stored-session replay on boot: clear
-          // the stored token and reload straight into a clean sign-in screen
-          // rather than leaving a scary error sitting over whatever was on
-          // screen. This can interrupt in-progress work, but continuing to let
-          // a revoked account keep using the data isn't the safer failure
-          // mode here. Deliberately NOT disableAutoSelect() here, this is
-          // almost always just the token's normal ~1hr expiry, not a genuinely
-          // revoked account, and disabling auto-select would block the silent
-          // one-tap re-sign-in that's about to run on the reload.
-          sessionStore.clear();
-          reloadForReSignIn();
+          if (explicit) {
+            disableAutoSelect();
+            onExpired(e.message);
+          } else {
+            sessionStore.clear();
+            reloadForReSignIn();
+          }
+          return false;
         }
-        // Any other failure (a network hiccup despite navigator.onLine, a
-        // transient 5xx, etc.) isn't worth interrupting an already-working
-        // session over; just leave things as they are.
+      }
+      sessionStore.store(token, claims?.email || null, claims?.name || null);
+      knownToken = token;
+      knownEmail = claims?.email || null;
+      onToken(token);
+      return true;
+    }
+
+    async function refresh(expectedEmail = knownEmail) {
+      if (!navigator.onLine) return false;
+      const token = await requestSilentToken();
+      if (!token) return false;
+      return apply(token, { expectedEmail });
+    }
+
+    async function tick({ resumed = false } = {}) {
+      if (!isActive() || !navigator.onLine || running) return;
+      if (document.visibilityState === "hidden") return;
+      running = true;
+      try {
+        if (resumed) attemptedFor = null;
+        const stored = sessionStore.load();
+        // Signed out, or the app already showed its "sign in again" card.
+        if (!stored) return;
+
+        if (stored.idToken !== knownToken) {
+          // First look, or another tab/app on this origin stored a fresher one.
+          const adopt = knownToken !== null && !isTokenExpired(stored.idToken);
+          knownToken = stored.idToken;
+          knownEmail = stored.email || decodeIdTokenPayload(stored.idToken)?.email || null;
+          if (adopt) onToken(stored.idToken);
+        }
+
+        if (expiresWithin(stored.idToken, REFRESH_LEAD_MS)) {
+          if (attemptedFor !== stored.idToken) {
+            attemptedFor = stored.idToken;
+            if (await refresh()) return;
+          }
+          if (isTokenExpired(stored.idToken)) {
+            sessionStore.clear();
+            onExpired();
+          }
+          return;
+        }
+
+        if (resumed) {
+          try {
+            await check(stored.idToken);
+          } catch (e) {
+            // An in-date token rejected: the account was taken off the
+            // allowlist. Continuing to let it use the data isn't the safer
+            // failure mode, so reload into a clean sign-in screen.
+            // Deliberately NOT disableAutoSelect(), see boot above.
+            if (e && e.code === "unauthorized") {
+              sessionStore.clear();
+              reloadForReSignIn();
+            }
+            // Anything else (network hiccup, transient 5xx) isn't worth
+            // interrupting a working session over.
+          }
+        }
       } finally {
-        revalidating = false;
+        running = false;
       }
     }
 
+    activeWatcher = {
+      isActive,
+      accept(token, explicit) {
+        apply(token, { explicit });
+      },
+    };
+
+    setInterval(() => tick(), REFRESH_CHECK_MS);
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "visible") revalidate();
+      if (document.visibilityState === "visible") tick({ resumed: true });
     });
     window.addEventListener("pageshow", (e) => {
-      if (e.persisted) revalidate();
+      if (e.persisted) tick({ resumed: true });
     });
+    window.addEventListener("online", () => tick({ resumed: true }));
+
+    // For an app that got a 401 mid-use: try once to get a fresh token
+    // silently before the user has to click. Resolves true on success.
+    return { refresh };
   }
 
   window.CamoAuth = {
@@ -424,7 +580,7 @@
     boot,
     renderButton,
     disableAutoSelect,
-    watchResume,
+    watchSession,
     reloadForReSignIn,
     wasReSignInReload,
   };

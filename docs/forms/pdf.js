@@ -584,10 +584,14 @@
 
       const lineL = { x1: ML, x2: ML + 262 };
       const lineR = { x1: ML + 323, x2: ML + 475 };
-      // signature image sits on the first line
-      const imgH = Math.min(40, sig.img ? (sig.img.height / sig.img.width) * 230 : 0);
+      // signature image sits on the first line: app.js crops it to the ink,
+      // so its bottom edge is the lowest stroke. Fit it in the box above the
+      // line, keeping its shape.
       y -= 44;
-      if (sig.img) page.drawImage(sig.img, { x: ML + 4, y: y + 2, width: (sig.img.width / sig.img.height) * imgH, height: imgH });
+      if (sig.img) {
+        const fit = Math.min((lineL.x2 - lineL.x1 - 8) / sig.img.width, 40 / sig.img.height);
+        page.drawImage(sig.img, { x: ML + 4, y: y + 2, width: sig.img.width * fit, height: sig.img.height * fit });
+      }
       T(sig.date, lineR.x1 + 2, y + 5, { size: 10.5 });
       hline(lineL.x1, lineL.x2, y, C.ink, 0.8);
       hline(lineR.x1, lineR.x2, y, C.ink, 0.8);

@@ -737,6 +737,33 @@ dt .notes-badge {
   margin-top: 1rem;
 }
 
+/* the payment link as a QR code for the customer's phone camera; white
+   around the code (the quiet zone) so phones read it on the tinted card */
+.payment__qr {
+  margin-top: 1rem;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
+  text-align: center;
+}
+
+.payment__qr-code {
+  width: min(260px, 100%);
+  aspect-ratio: 1;
+  padding: 0;
+  border-radius: 0.5rem;
+  overflow: hidden;
+  background: #fff;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.08);
+}
+
+.payment__qr-code svg {
+  display: block;
+  width: 100%;
+  height: 100%;
+}
+
 /* "Payment coming later" in the check notice: a link that picks that option */
 .payment__link-button {
   display: inline;

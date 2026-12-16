@@ -122,6 +122,13 @@ window.FORM_STAIRLIFT_TYPE_KEYWORDS = [
 // Product name keywords for the "$manufacturer" prefill, matched the same way
 // as FORM_STAIRLIFT_TYPE_KEYWORDS. When none match, the manufacturer is the
 // product name's first word ("Bruno Elite" -> "Bruno").
+// For stairlift line items, the SKU's prefix wins over the name, since line
+// item names often leave the maker out ("SRE 2010E - Elite - Straight Rail").
+window.FORM_MANUFACTURER_SKU_PREFIXES = [
+  { prefix: "bruno--", manufacturer: "Bruno" },
+  { prefix: "access--", manufacturer: "Access BDD" },
+];
+
 window.FORM_MANUFACTURER_KEYWORDS = [
   { keyword: "FlowX", manufacturer: "Access BDD" },
   { keyword: "HomeGlide", manufacturer: "Access BDD" },

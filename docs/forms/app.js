@@ -80,6 +80,9 @@ const state = {
   checkingSession: false,
   authError: null,
   sessionExpired: false,
+  // shown in the "sign in again" card, e.g. when the account picked there
+  // isn't allowed
+  sessionExpiredMessage: null,
   idToken: null,
   userEmail: null,
   userName: null,
@@ -138,9 +141,13 @@ const state = {
   companyCam: emptyCompanyCam(),
   // "Review and sign" is waiting for picked photos still downloading
   preparingPhotos: false,
+  // true while the PDF preview builds; the form stays up until it's done
+  preparingPreview: false,
   // the payment link call in flight and the deal's Amount Outstanding, see
   // paymentLinkRequest(); the link itself is in the payment field's value
   payLink: emptyPayLink(),
+  // the payment link's QR code is showing (for the customer's phone camera)
+  payQrOpen: false,
 
   // review and sign
   signerName: "",
@@ -267,14 +274,17 @@ async function api(path, { method = "GET", query = {}, body, idToken = state.idT
 }
 
 // Any call after sign-in can hit an expired token (Google ID tokens last
-// about an hour, a long job can outlast that). Instead of throwing the
-// tech's work away, show an inline "sign in again" card; a fresh sign-in
-// swaps the token and keeps everything else, then they retry.
+// about an hour). sessionWatch (bottom of this file) normally swaps in a
+// fresh one before that, but if a call still gets a 401, instead of throwing
+// the tech's work away, show an inline "sign in again" card and try one
+// silent refresh right away; either way the new token is swapped in and
+// everything else is kept, then they retry.
 function handleApiError(e, setMessage) {
   if (e.code === "unauthorized" && state.authed) {
     state.sessionExpired = true;
     sessionStore.clear();
     setMessage("Your sign-in expired. Sign in again above, then try again.");
+    sessionWatch.refresh(state.userEmail);
   } else {
     setMessage(e.message);
   }
@@ -475,6 +485,7 @@ function openRecord(data) {
   state.companyCam = emptyCompanyCam();
   photoEpoch++;
   state.payLink = emptyPayLink();
+  state.payQrOpen = false;
   payLinkSeq++;
   state.signerName = state.values.customer_name || "";
   state.signerRelationship = "";
@@ -550,7 +561,18 @@ function stairliftTypeFromProduct(name = dealProductWords()) {
   return hit ? hit.type : "";
 }
 
-function manufacturerFromProduct(name = dealProductWords()) {
+// A line item's SKU names the maker ("bruno--sre-2010e--outdoor-straight"),
+// even when its name doesn't ("SRE 2010E - Elite - ..."). See
+// FORM_MANUFACTURER_SKU_PREFIXES in fields.js; blank when none match.
+function manufacturerFromSku(sku) {
+  const s = String(sku || "").toLowerCase();
+  const hit = (window.FORM_MANUFACTURER_SKU_PREFIXES || []).find(({ prefix }) => s.startsWith(prefix.toLowerCase()));
+  return hit ? hit.manufacturer : "";
+}
+
+function manufacturerFromProduct(name = dealProductWords(), sku = "") {
+  const fromSku = manufacturerFromSku(sku);
+  if (fromSku) return fromSku;
   const hit = productKeywordMatch(window.FORM_MANUFACTURER_KEYWORDS, name);
   return hit ? hit.manufacturer : String(name || "").trim().split(/\s+/)[0] || "";
 }
@@ -568,18 +590,18 @@ function emptyUnit() {
   return { product: "", manufacturer: "", serial_numbers: "", stairlift_type: "" };
 }
 
-function unitFromName(name) {
+function unitFromName(name, sku = "") {
   const product = productWords(name);
-  return { product, manufacturer: manufacturerFromProduct(product), serial_numbers: "", stairlift_type: stairliftTypeFromProduct(product) };
+  return { product, manufacturer: manufacturerFromProduct(product, sku), serial_numbers: "", stairlift_type: stairliftTypeFromProduct(product) };
 }
 
 function unitsPrefill() {
-  const names = [];
+  const lines = [];
   (state.lineItems || []).filter(isStairliftLine).forEach((li) => {
     const n = Math.max(1, Math.round(Number(li.quantity) || 1));
-    for (let i = 0; i < n; i++) names.push(String(li.name || li.sku || "").trim());
+    for (let i = 0; i < n; i++) lines.push({ name: String(li.name || li.sku || "").trim(), sku: li.sku || "" });
   });
-  const units = (names.length ? names : [dealProductWords()]).map(unitFromName);
+  const units = (lines.length ? lines : [{ name: dealProductWords(), sku: "" }]).map((l) => unitFromName(l.name, l.sku));
   // The deal's serial numbers (one per line in HubSpot) go one per unit when
   // the counts match; otherwise all of them stay on the first unit.
   const serials = String(state.record?.properties?.serial_numbers || "").split(/\s*[\n,;]+\s*/).map((s) => s.trim()).filter(Boolean);
@@ -1328,7 +1350,7 @@ function validateForm() {
 
 async function goToReview() {
   if (recordingKind) stopRecording();
-  if (state.preparingPhotos) return;
+  if (state.preparingPhotos || state.preparingPreview) return;
   // Photos still downloading in the background: wait for them here, so the
   // tech only ever waits if they reach review before the downloads finish.
   if (photoLoads.size) {
@@ -1350,9 +1372,19 @@ async function goToReview() {
   }
   if (!state.signerName) state.signerName = state.values.customer_name || "";
   if (!state.customerEmail) state.customerEmail = state.values.customer_email || state.contact?.email || "";
+  // Stay on the form until the preview is fully drawn, so the review page
+  // never shows up half built (notes and payment jumping as pages arrive).
+  state.preparingPreview = true;
+  render();
+  const current = await buildPreview();
+  state.preparingPreview = false;
+  if (!current || state.step !== "fill") {
+    render();
+    return;
+  }
   state.step = "review";
   window.scrollTo(0, 0);
-  buildPreview();
+  render();
 }
 
 function backToForm() {
@@ -1887,6 +1919,7 @@ function startAnother() {
   state.companyCam = emptyCompanyCam();
   photoEpoch++;
   state.payLink = emptyPayLink();
+  state.payQrOpen = false;
   payLinkSeq++;
   state.result = null;
   state.searchQuery = "";
@@ -1929,6 +1962,49 @@ function pdfContact() {
   return { name: state.userName || "", email: state.userEmail || "" };
 }
 
+// The pad's PNG is the whole canvas, so ink drawn high up would float above
+// the line in the PDF. Crop to the strokes (plus a little room for the pen
+// width) so the PDF can sit the signature right on the line.
+function trimSignature(dataUrl) {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      const w = img.naturalWidth;
+      const h = img.naturalHeight;
+      const c = document.createElement("canvas");
+      c.width = w;
+      c.height = h;
+      const ctx = c.getContext("2d");
+      ctx.drawImage(img, 0, 0);
+      const px = ctx.getImageData(0, 0, w, h).data;
+      let top = h, left = w, right = -1, bottom = -1;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w; x++) {
+          if (px[(y * w + x) * 4 + 3] > 0) {
+            if (x < left) left = x;
+            if (x > right) right = x;
+            if (y < top) top = y;
+            bottom = y;
+          }
+        }
+      }
+      if (right < 0) return resolve(dataUrl);
+      const pad = Math.round(2 * (window.devicePixelRatio || 1));
+      left = Math.max(0, left - pad);
+      top = Math.max(0, top - pad);
+      right = Math.min(w - 1, right + pad);
+      bottom = Math.min(h - 1, bottom + pad);
+      const out = document.createElement("canvas");
+      out.width = right - left + 1;
+      out.height = bottom - top + 1;
+      out.getContext("2d").drawImage(c, left, top, out.width, out.height, 0, 0, out.width, out.height);
+      resolve(out.toDataURL("image/png"));
+    };
+    img.onerror = () => resolve(dataUrl);
+    img.src = dataUrl;
+  });
+}
+
 // signedAt null builds the unsigned preview shown on the review page: no
 // signature image and no signed date, everything else as the real copy.
 async function buildPdf(signedAt) {
@@ -1942,7 +2018,7 @@ async function buildPdf(signedAt) {
     notes: noteSections().filter((n) => n.kind.customerFacing && n.text).map((n) => ({ label: n.kind.label, text: n.text })),
     photos: photoKey ? readyPhotos(photoKey).map((p) => ({ dataUrl: p.dataUrl })) : [],
     signature: {
-      pngDataUrl: preview ? null : state.signatureDataUrl,
+      pngDataUrl: preview || !state.signatureDataUrl ? null : await trimSignature(state.signatureDataUrl),
       name: preview ? "" : state.signerName.trim(),
       relationship: preview ? "" : state.signerRelationship.trim(),
       signedAtIso: preview ? null : signedAt,
@@ -2012,7 +2088,8 @@ function canvasToBlob(canvas) {
   });
 }
 
-// Pages appear one by one as they're drawn. Only the preview's own slot in
+// Resolves true once this run finished (ready or error), false if a newer
+// run or clearPreview replaced it. Pages appear one by one as they're drawn. Only the preview's own slot in
 // the page is updated (syncPreviewDom), not the whole review page, so a
 // signature being drawn is never interrupted.
 async function buildPreview() {
@@ -2025,7 +2102,7 @@ async function buildPreview() {
   let loadingTask = null;
   try {
     const [blob, pdfjs] = await Promise.all([buildPdf(null), loadPdfjs()]);
-    if (run !== previewRun) return;
+    if (run !== previewRun) return false;
     pdfUrl = URL.createObjectURL(blob);
     loadingTask = pdfjs.getDocument({ data: new Uint8Array(await blob.arrayBuffer()) });
     const pdfDoc = await loadingTask.promise;
@@ -2051,7 +2128,7 @@ async function buildPreview() {
     pages.forEach((url) => URL.revokeObjectURL(url));
     if (run !== previewRun) {
       if (pdfUrl) URL.revokeObjectURL(pdfUrl);
-      return;
+      return false;
     }
     console.error(e);
     // Keep the PDF itself if it built, so "Open full size" still works.
@@ -2061,6 +2138,7 @@ async function buildPreview() {
     if (loadingTask) loadingTask.destroy().catch(() => {});
   }
   syncPreviewDom();
+  return true;
 }
 
 // Brings #pdf-preview-slot up to date with state.preview. While pages are
@@ -2124,6 +2202,7 @@ function sessionExpiredHtml() {
     <div class="forms-notice forms-notice--warn">
       <div>
         <strong>Your sign-in expired.</strong> Sign in again to keep going. Nothing you've filled in is lost.
+        ${state.sessionExpiredMessage ? `<p class="form-error">${escapeHtml(state.sessionExpiredMessage)}</p>` : ""}
         ${state.authLoading ? `<div class="panel__loading"><span class="spinner" aria-hidden="true"></span>Signing you in…</div>` : ""}
       </div>
       <div id="google-signin-button"></div>
@@ -2404,7 +2483,9 @@ function paymentFieldHtml(field, label, error) {
             : "Open it for the customer to pay by card or bank account (ACH). One payment only. This turns green by itself once they've paid."}</p>
           <div class="voice__row">
             <a href="${escapeHtml(paymentPageUrl(pay.link.url))}" target="_blank" rel="noopener noreferrer" class="btn ${pay.link.paid ? "btn--muted" : "btn--primary"}">Open the payment page</a>
+            ${pay.link.paid ? "" : `<button type="button" class="btn btn--muted" data-action="toggle-payment-qr" aria-expanded="${state.payQrOpen}">${state.payQrOpen ? "Hide QR code" : "Show QR code"}</button>`}
           </div>
+          ${!pay.link.paid && state.payQrOpen ? paymentQrHtml(paymentPageUrl(pay.link.url)) : ""}
         </div>`;
     } else if (p.message) {
       detail = `<p class="muted-text payment__status">${escapeHtml(p.message)}</p>`;
@@ -2453,6 +2534,24 @@ function paymentFieldHtml(field, label, error) {
       ${error ? `<p class="field__error">${escapeHtml(error)}</p>` : ""}
     </fieldset>
   `;
+}
+
+// The payment page as a QR code, for the customer to scan with their phone's
+// camera and pay there (same URL as "Open the payment page", email filled in).
+// vendor/qrcode.js draws it as an inline SVG.
+function paymentQrHtml(url) {
+  let svg = "";
+  try {
+    svg = window.qrSvg ? window.qrSvg(url) : "";
+  } catch (e) {
+    svg = "";
+  }
+  if (!svg) return `<p class="form-error">Couldn't draw the QR code. Use "Open the payment page" instead.</p>`;
+  return `
+    <div class="payment__qr">
+      <div class="payment__qr-code" aria-label="QR code for the payment page">${svg}</div>
+      <p class="checklist__detail">Have the customer point their phone's camera at this code and tap the link that pops up to pay on their own phone.</p>
+    </div>`;
 }
 
 function fieldWrapHtml(field, id, label, control, error) {
@@ -2621,7 +2720,7 @@ function fillHtml() {
     <div class="forms-actions">
       ${errorCount ? `<p class="form-error">${errorCount === 1 ? "1 field needs" : `${errorCount} fields need`} attention.</p>` : ""}
       <button type="button" class="btn btn--primary forms-actions__main" data-action="go-review"
-        ${anyVoice((v) => v.status === "transcribing") ? 'disabled title="Waiting for the voice note"' : state.preparingPhotos ? "disabled" : ""}>${state.preparingPhotos ? '<span class="spinner" aria-hidden="true"></span> Getting the photos ready…' : "Review and sign"}</button>
+        ${anyVoice((v) => v.status === "transcribing") ? 'disabled title="Waiting for the voice note"' : state.preparingPhotos || state.preparingPreview ? "disabled" : ""}>${state.preparingPhotos ? '<span class="spinner" aria-hidden="true"></span> Getting the photos ready…' : state.preparingPreview ? '<span class="spinner" aria-hidden="true"></span> Building the preview…' : "Review and sign"}</button>
     </div>
   `;
 }
@@ -2996,6 +3095,10 @@ document.addEventListener("click", (e) => {
     case "retry-payment-link":
       paymentLinkRequest("create");
       break;
+    case "toggle-payment-qr":
+      state.payQrOpen = !state.payQrOpen;
+      render();
+      break;
     case "pick-payment-later":
       setPaymentMethod(el.dataset.key, "later");
       document.getElementById(`field-${el.dataset.key}-method-${PAYMENT_METHODS.findIndex((m) => m.value === "later")}`)?.focus({ preventScroll: true });
@@ -3071,9 +3174,26 @@ if (DEV_BYPASS_CANDIDATE) {
   bootGoogleAuth();
 }
 
-// Skipped for the local dev bypass, which has no Google token to re-check.
-CamoAuth.watchResume({
+// Keeps the Google token fresh while the tech works (a silent refresh a few
+// minutes before it expires, and a re-check whenever the app is resumed),
+// see CamoAuth.watchSession in ../globals/google-auth.js. Skipped for the
+// local dev bypass, which has no Google token.
+const sessionWatch = CamoAuth.watchSession({
   isActive: () => state.authed && !state.devBypass,
   sessionStore,
   check: (idToken) => api("lookup", { query: { fetch: "ping" }, idToken }),
+  onToken: (idToken) => {
+    const claims = CamoAuth.decodeIdTokenPayload(idToken);
+    state.idToken = idToken;
+    state.userEmail = claims?.email || null;
+    state.userName = claims?.name || null;
+    state.sessionExpired = false;
+    state.sessionExpiredMessage = null;
+    render();
+  },
+  onExpired: (message) => {
+    state.sessionExpired = true;
+    state.sessionExpiredMessage = message || null;
+    render();
+  },
 });
