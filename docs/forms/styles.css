@@ -737,31 +737,66 @@ dt .notes-badge {
   margin-top: 1rem;
 }
 
-/* the payment link as a QR code for the customer's phone camera; white
-   around the code (the quiet zone) so phones read it on the tinted card */
-.payment__qr {
-  margin-top: 1rem;
+/* the payment link's QR code modal (syncPayQrModal() in app.js): a white
+   card over a dimmed page, same look as the CPQ's send quote modal; the code
+   is as large as the card allows so a phone camera reads it easily */
+body.pay-qr-open {
+  overflow: hidden;
+}
+
+.pay-qr {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgb(17 24 39 / 0.5);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: max(1rem, env(safe-area-inset-top)) 1rem max(1rem, env(safe-area-inset-bottom));
+  overflow-y: auto;
+}
+
+.pay-qr__sheet {
+  width: 100%;
+  max-width: 26rem;
+  margin: auto;
+  padding: 1.75rem 1.5rem 1.5rem;
+  border-radius: 1rem;
+  background: var(--color-white, #fff);
+  box-shadow: var(--shadow-md);
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 0.5rem;
+  gap: 1rem;
   text-align: center;
+  color: #111827;
 }
 
-.payment__qr-code {
-  width: min(260px, 100%);
+.pay-qr__title {
+  margin: 0;
+  font-size: 1.25rem;
+  font-weight: 600;
+}
+
+.pay-qr__code {
+  width: min(100%, 60vh, 20rem);
   aspect-ratio: 1;
-  padding: 0;
-  border-radius: 0.5rem;
-  overflow: hidden;
-  background: #fff;
-  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.08);
 }
 
-.payment__qr-code svg {
+.pay-qr__code svg {
   display: block;
   width: 100%;
   height: 100%;
+}
+
+.pay-qr__hint {
+  margin: 0;
+  font-size: 0.9375rem;
+  color: #4b5563;
+}
+
+.pay-qr__close {
+  min-width: 10rem;
 }
 
 /* "Payment coming later" in the check notice: a link that picks that option */

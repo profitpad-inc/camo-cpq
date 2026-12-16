@@ -146,7 +146,8 @@ const state = {
   // the payment link call in flight and the deal's Amount Outstanding, see
   // paymentLinkRequest(); the link itself is in the payment field's value
   payLink: emptyPayLink(),
-  // the payment link's QR code is showing (for the customer's phone camera)
+  // the payment link's QR code modal is open (for the customer's phone
+  // camera), see syncPayQrModal()
   payQrOpen: false,
 
   // review and sign
@@ -163,6 +164,9 @@ const state = {
   result: null,
   pdfBlob: null,
   pdfFileName: null,
+  // The signed PDF's link from the deal's install_completed_pdf: set when the
+  // install was already completed, so the form opens on the done screen.
+  completedPdfUrl: null,
 };
 
 function emptyVoice() {
@@ -495,16 +499,31 @@ function openRecord(data) {
   state.reviewErrors = {};
   state.result = null;
   state.submitError = null;
-  restoreDraft();
-  state.step = "fill";
+  state.completedPdfUrl = completedPdfUrl(data.record);
   setRecordInUrl(data.record.type, data.record.id);
   window.scrollTo(0, 0);
+  // Already completed (the submit saved the signed PDF's link on the deal):
+  // show the done screen instead of a new form. Nothing else is loaded.
+  if (state.completedPdfUrl) {
+    state.step = "done";
+    return;
+  }
+  restoreDraft();
+  state.step = "fill";
   loadCompanyCamPhotos();
   // Photos picked before a reload come back from the draft as ids only.
   photosFieldKeys().forEach((key) => (state.photos[key] || []).forEach((p) => fetchPhotoData(key, p.id)));
   // The deal's Amount Outstanding, and whether a link from the draft is
   // paid or out of date.
   if (paymentField()) paymentLinkRequest("status");
+}
+
+// The deal's install_completed_pdf, written by the submit workflow after the
+// signed PDF uploads. Only an http(s) link counts.
+function completedPdfUrl(record) {
+  if (!record || record.type !== "deal") return null;
+  const url = String(record.properties?.install_completed_pdf || "").trim();
+  return /^https?:\/\//i.test(url) ? url : null;
 }
 
 function changeRecord() {
@@ -1166,10 +1185,13 @@ function togglePhoto(key, id) {
 // Picking card or ACH asks n8n (camo-forms/payment-link) for a one-time
 // HubSpot payment link for the deal's Amount Outstanding; one link takes
 // both, the customer picks at checkout. The link the form holds ({ id, url,
-// amount, paid }) is kept in the draft and sent back with each call, so n8n
-// reuses it while the amount is unchanged and replaces it when it changed.
-// Switching to check or "coming later" deletes an unpaid link. A paid link
-// is never touched. The check itself is recorded on submit.
+// amount, paid }) is kept in the draft (saved at once when it changes) and
+// sent back with each call, so n8n reuses it while the amount is unchanged
+// and replaces it when it changed. n8n also keeps the link on the deal
+// (form_payment_link), so a lost draft or another device still finds it.
+// Submit deletes an unpaid link if the final choice is check or "coming
+// later". A paid link is never touched. The check itself is recorded on
+// submit.
 const PAYMENT_METHODS = [
   { value: "card", label: "Credit card", online: true },
   { value: "ach", label: "ACH (bank transfer)", online: true },
@@ -1247,12 +1269,18 @@ async function paymentLinkRequest(action, { quiet = false } = {}) {
     if (quiet) {
       if (r.status === "error") return;
       const changed = JSON.stringify(link) !== JSON.stringify(current.link);
-      if (changed) setFieldValue(field.key, { ...current, link });
+      if (changed) {
+        setFieldValue(field.key, { ...current, link });
+        // Saved now, not 400 ms later: a page closed right after must not
+        // lose which link this deal has.
+        saveDraft();
+      }
       if (outstanding != null) state.payLink.outstanding = outstanding;
       if (changed) render();
       return;
     }
     setFieldValue(field.key, { ...current, link });
+    saveDraft();
     state.payLink = {
       busy: null,
       error: r.status === "error" ? r.message || "Could not make the payment link." : null,
@@ -1922,6 +1950,7 @@ function startAnother() {
   state.payQrOpen = false;
   payLinkSeq++;
   state.result = null;
+  state.completedPdfUrl = null;
   state.searchQuery = "";
   state.searchResults = [];
   setRecordInUrl(null, null);
@@ -2483,9 +2512,8 @@ function paymentFieldHtml(field, label, error) {
             : "Open it for the customer to pay by card or bank account (ACH). One payment only. This turns green by itself once they've paid."}</p>
           <div class="voice__row">
             <a href="${escapeHtml(paymentPageUrl(pay.link.url))}" target="_blank" rel="noopener noreferrer" class="btn ${pay.link.paid ? "btn--muted" : "btn--primary"}">Open the payment page</a>
-            ${pay.link.paid ? "" : `<button type="button" class="btn btn--muted" data-action="toggle-payment-qr" aria-expanded="${state.payQrOpen}">${state.payQrOpen ? "Hide QR code" : "Show QR code"}</button>`}
+            ${pay.link.paid ? "" : `<button type="button" class="btn btn--muted" data-action="open-payment-qr" aria-haspopup="dialog">Show QR code</button>`}
           </div>
-          ${!pay.link.paid && state.payQrOpen ? paymentQrHtml(paymentPageUrl(pay.link.url)) : ""}
         </div>`;
     } else if (p.message) {
       detail = `<p class="muted-text payment__status">${escapeHtml(p.message)}</p>`;
@@ -2536,23 +2564,170 @@ function paymentFieldHtml(field, label, error) {
   `;
 }
 
-// The payment page as a QR code, for the customer to scan with their phone's
-// camera and pay there (same URL as "Open the payment page", email filled in).
-// vendor/qrcode.js draws it as an inline SVG.
-function paymentQrHtml(url) {
+// The payment page as a QR code in a full-screen modal, for the customer to
+// scan with their phone's camera and pay on their own phone (same URL as
+// "Open the payment page", email filled in). vendor/qrcode.js draws it as an
+// inline SVG. The modal lives on <body>, outside #app, so render() doesn't
+// rebuild it (no flicker from the payment poll); syncPayQrModal() runs after
+// every render and only redraws when the URL changes. It's a white card over
+// a dimmed page (a click on the backdrop closes it). A web page can't set the
+// screen's brightness; the modal holds a screen wake lock so the screen
+// doesn't dim or sleep while the customer scans.
+let payQrModalEl = null;
+let payQrUrl = null;
+let payQrWakeLock = null;
+let payQrReturnFocus = null;
+
+function payQrCurrentUrl() {
+  if (!state.payQrOpen || !state.authed || !["fill", "review"].includes(state.step)) return null;
+  const field = paymentField();
+  if (!field) return null;
+  const pay = normalizePayment(state.values[field.key]);
+  if (!paymentMethod(pay.method)?.online || !pay.link || pay.link.paid || !pay.link.url) return null;
+  return paymentPageUrl(pay.link.url);
+}
+
+// index.html loads vendor/qrcode.js, but a page cached from before it was
+// added (seen 2026-12-16: a stale index.html with the new app.js) won't
+// have it, so the modal loads it itself when it's missing.
+let qrLibPromise = null;
+let qrLibFailed = false; // this open's load failed; shows the error, retried on the next open
+
+function ensureQrLib() {
+  if (window.qrSvg) return Promise.resolve(true);
+  if (!qrLibPromise) {
+    qrLibPromise = new Promise((resolve) => {
+      const el = document.createElement("script");
+      el.src = new URL("./vendor/qrcode.js", document.baseURI).href;
+      el.onload = () => resolve(!!window.qrSvg);
+      el.onerror = () => {
+        qrLibPromise = null; // let a later open try again
+        resolve(false);
+      };
+      document.head.appendChild(el);
+    });
+  }
+  return qrLibPromise;
+}
+
+function payQrModalHtml(url) {
+  if (!window.qrSvg && qrLibPromise) {
+    return `
+    <div class="pay-qr__sheet" role="dialog" aria-modal="true" aria-label="Payment QR code">
+      <div class="panel__loading"><span class="spinner" aria-hidden="true"></span>Drawing the QR code…</div>
+      <button type="button" class="btn btn--muted pay-qr__close" data-action="close-payment-qr">Close</button>
+    </div>`;
+  }
   let svg = "";
   try {
     svg = window.qrSvg ? window.qrSvg(url) : "";
   } catch (e) {
+    console.error("Payment QR code failed", e);
     svg = "";
   }
-  if (!svg) return `<p class="form-error">Couldn't draw the QR code. Use "Open the payment page" instead.</p>`;
+  const field = paymentField();
+  const pay = field ? normalizePayment(state.values[field.key]) : null;
+  const amount = pay?.link ? formatMoney(pay.link.amount) : "";
   return `
-    <div class="payment__qr">
-      <div class="payment__qr-code" aria-label="QR code for the payment page">${svg}</div>
-      <p class="checklist__detail">Have the customer point their phone's camera at this code and tap the link that pops up to pay on their own phone.</p>
+    <div class="pay-qr__sheet" role="dialog" aria-modal="true" aria-labelledby="pay-qr-title">
+      <h2 id="pay-qr-title" class="pay-qr__title">Scan to pay${amount ? ` ${escapeHtml(amount)}` : ""}</h2>
+      ${svg
+        ? `<div class="pay-qr__code" role="img" aria-label="QR code for the payment page">${svg}</div>
+           <p class="pay-qr__hint">Point your phone's camera at the code, then tap the link that pops up to pay by card or bank account.</p>`
+        : `<p class="form-error">Couldn't draw the QR code. Close this and use "Open the payment page" instead.</p>`}
+      <button type="button" class="btn btn--primary pay-qr__close" data-action="close-payment-qr">Close</button>
     </div>`;
 }
+
+async function payQrRequestWakeLock() {
+  if (!payQrModalEl || payQrWakeLock || document.visibilityState !== "visible" || !navigator.wakeLock) return;
+  try {
+    const lock = await navigator.wakeLock.request("screen");
+    if (!payQrModalEl) {
+      lock.release().catch(() => {});
+      return;
+    }
+    payQrWakeLock = lock;
+    lock.addEventListener("release", () => {
+      if (payQrWakeLock === lock) payQrWakeLock = null;
+    });
+  } catch (e) {
+    // not allowed (battery saver, unsupported): the modal still works
+  }
+}
+
+function syncPayQrModal() {
+  const url = payQrCurrentUrl();
+  if (!url) {
+    // closed, or the link went away / got paid: drop the modal
+    if (state.payQrOpen && !payQrModalEl) state.payQrOpen = false;
+    if (payQrModalEl) closePayQrModal();
+    return;
+  }
+  if (!payQrModalEl) {
+    payQrReturnFocus = document.activeElement;
+    payQrModalEl = document.createElement("div");
+    payQrModalEl.className = "pay-qr";
+    // a click on the dimmed backdrop (not the card) closes it
+    payQrModalEl.addEventListener("click", (e) => {
+      if (e.target === payQrModalEl) closePayQrModal();
+    });
+    document.body.appendChild(payQrModalEl);
+    document.body.classList.add("pay-qr-open");
+    const shell = document.querySelector(".app-shell");
+    if (shell) shell.inert = true;
+    payQrUrl = null;
+    payQrRequestWakeLock();
+  }
+  if (!window.qrSvg && !qrLibPromise && !qrLibFailed) {
+    // start loading, show the spinner, then draw once it's in
+    ensureQrLib().then((ok) => {
+      qrLibFailed = !ok;
+      payQrUrl = null;
+      if (payQrModalEl) syncPayQrModal();
+    });
+    payQrUrl = null;
+  }
+  const drawn = window.qrSvg ? url : `${qrLibPromise ? "loading" : "failed"}:${url}`;
+  if (payQrUrl !== drawn) {
+    payQrUrl = drawn;
+    payQrModalEl.innerHTML = payQrModalHtml(url);
+    payQrModalEl.querySelector(".pay-qr__close")?.focus({ preventScroll: true });
+  }
+}
+
+function closePayQrModal() {
+  state.payQrOpen = false;
+  if (payQrModalEl) {
+    payQrModalEl.remove();
+    payQrModalEl = null;
+  }
+  payQrUrl = null;
+  qrLibFailed = false;
+  document.body.classList.remove("pay-qr-open");
+  const shell = document.querySelector(".app-shell");
+  if (shell) shell.inert = false;
+  if (payQrWakeLock) {
+    payQrWakeLock.release().catch(() => {});
+    payQrWakeLock = null;
+  }
+  // back to the "Show QR code" button (render() may have replaced it)
+  const back = payQrReturnFocus?.isConnected ? payQrReturnFocus : root.querySelector('[data-action="open-payment-qr"]');
+  payQrReturnFocus = null;
+  back?.focus?.({ preventScroll: true });
+}
+
+// The browser drops a wake lock when the tab is hidden; take it back on return.
+document.addEventListener("visibilitychange", () => {
+  if (payQrModalEl && document.visibilityState === "visible") payQrRequestWakeLock();
+});
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && payQrModalEl) {
+    e.preventDefault();
+    closePayQrModal();
+  }
+});
 
 function fieldWrapHtml(field, id, label, control, error) {
   return `
@@ -2844,6 +3019,7 @@ function reviewHtml() {
 }
 
 function doneHtml() {
+  if (!state.result && state.completedPdfUrl) return alreadyDoneHtml();
   const r = state.result || {};
   const recordUrl = hubspotRecordUrl(state.record.type, state.record.id);
   const dryRun = r.dry_run !== false;
@@ -2856,6 +3032,7 @@ function doneHtml() {
     r.note_saved === false && `The note could not be added to the ${recordLabel} in HubSpot.`,
     r.recordings_failed > 0 && "A voice note recording could not be saved to HubSpot.",
     r.deal_updated === false && "The serial numbers could not be saved on the deal.",
+    r.pdf_link_saved === false && "The link to the signed PDF could not be saved on the deal, so the form won't show this install as completed. Tell the office.",
     r.payment && r.payment.recorded === false && `The check payment could not be recorded in HubSpot${r.payment.message ? ` (${r.payment.message})` : ""}. Tell the office.`,
   ].filter(Boolean);
   const pay = paymentField() ? normalizePayment(state.values[paymentField().key]) : null;
@@ -2884,6 +3061,25 @@ function doneHtml() {
       <div class="stack-3 forms-done-actions">
         ${recordUrl ? `<a href="${escapeHtml(recordUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn--muted btn--block">Open the ${escapeHtml(RECORD_TYPE_LABEL[state.record.type].toLowerCase())} in HubSpot</a>` : ""}
         <button type="button" class="btn btn--muted btn--block" data-action="download-again">Download the PDF again</button>
+        <button type="button" class="btn btn--primary btn--block" data-action="start-another">Start another form</button>
+      </div>
+    </div>
+  `;
+}
+
+// The done screen for a deal that was completed earlier (its
+// install_completed_pdf is set): same card, with the saved PDF's link in
+// place of "Download the PDF again", since this device may not have it.
+function alreadyDoneHtml() {
+  const recordUrl = hubspotRecordUrl(state.record.type, state.record.id);
+  const recordLabel = RECORD_TYPE_LABEL[state.record.type].toLowerCase();
+  return `
+    <div class="login-card login-card--wide">
+      <h2 class="login-card__title">${escapeHtml(currentForm().title)} signed</h2>
+      <p class="login-card__subtitle">This form was already completed and signed. The signed PDF is saved on the ${escapeHtml(recordLabel)} in HubSpot.</p>
+      <div class="stack-3 forms-done-actions">
+        <a href="${escapeHtml(state.completedPdfUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn--muted btn--block">Open the signed PDF</a>
+        ${recordUrl ? `<a href="${escapeHtml(recordUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn--muted btn--block">Open the ${escapeHtml(recordLabel)} in HubSpot</a>` : ""}
         <button type="button" class="btn btn--primary btn--block" data-action="start-another">Start another form</button>
       </div>
     </div>
@@ -2961,6 +3157,7 @@ function render() {
   CamoAuth.renderButton(document.getElementById("google-signin-button"));
   mountSignaturePad();
   mountDatePickers();
+  syncPayQrModal();
 }
 
 // --- events ---
@@ -3095,9 +3292,12 @@ document.addEventListener("click", (e) => {
     case "retry-payment-link":
       paymentLinkRequest("create");
       break;
-    case "toggle-payment-qr":
-      state.payQrOpen = !state.payQrOpen;
-      render();
+    case "open-payment-qr":
+      state.payQrOpen = true;
+      syncPayQrModal();
+      break;
+    case "close-payment-qr":
+      closePayQrModal();
       break;
     case "pick-payment-later":
       setPaymentMethod(el.dataset.key, "later");

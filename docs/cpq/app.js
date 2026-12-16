@@ -2970,14 +2970,16 @@ function summarySectionHtml() {
 // Payment schedule rows under the Total, in light grey. Same rule as the HubSpot
 // quote template (camo-quote-bold.html), keep the two in step:
 // Deposit: $1,000 or 10% of the total, whichever is lower, rounded to the nearest $50.
-// Payment 2: half of what's left after the deposit, waived if that's under $10,000.
-// Payment 3: the rest, so the three always add up to the total.
+// If what's left after the deposit is under $10,000: Payment 2 is all of it,
+// and there is no Payment 3 row.
+// Otherwise: Payment 2 is half of it, Payment 3 the rest, so they add up to the total.
+// The n8n "camo payment links" workflow makes the payment links on the same rule.
 function paymentScheduleRowsHtml(total, showCostColumn) {
   const depositRounded = Math.round((total * 0.1) / 50) * 50;
   const deposit = Math.min(depositRounded, 1000);
   const remaining = total - deposit;
-  const payment2Waived = remaining < 10000;
-  const payment2 = payment2Waived ? 0 : Math.round((remaining / 2) * 100) / 100;
+  const singlePayment = remaining < 10000;
+  const payment2 = singlePayment ? remaining : Math.round((remaining / 2) * 100) / 100;
   const payment3 = total - deposit - payment2;
   const costCell = showCostColumn ? `<td class="totals-table__cost"></td>` : "";
   const row = (label, value, extraClass = "") => `
@@ -2988,8 +2990,8 @@ function paymentScheduleRowsHtml(total, showCostColumn) {
             </tr>`;
   return [
     row("Deposit", currency.format(deposit), "totals-table__schedule--first"),
-    row("Payment 2", payment2Waived ? "Waived" : currency.format(payment2)),
-    row("Payment 3", currency.format(payment3)),
+    row("Payment 2", currency.format(payment2)),
+    singlePayment ? "" : row("Payment 3", currency.format(payment3)),
   ].join("");
 }
 
