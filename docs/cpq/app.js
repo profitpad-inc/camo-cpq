@@ -2974,6 +2974,7 @@ function summarySectionHtml() {
 // and there is no Payment 3 row.
 // Otherwise: Payment 2 is half of it, Payment 3 the rest, so they add up to the total.
 // The n8n "camo payment links" workflow makes the payment links on the same rule.
+// A last row notes the 2.9% card fee HubSpot adds at checkout (card only).
 function paymentScheduleRowsHtml(total, showCostColumn) {
   const depositRounded = Math.round((total * 0.1) / 50) * 50;
   const deposit = Math.min(depositRounded, 1000);
@@ -2992,6 +2993,10 @@ function paymentScheduleRowsHtml(total, showCostColumn) {
     row("Deposit", currency.format(deposit), "totals-table__schedule--first"),
     row("Payment 2", currency.format(payment2)),
     singlePayment ? "" : row("Payment 3", currency.format(payment3)),
+    `
+            <tr class="totals-table__schedule totals-table__fee-note">
+              <td colspan="${showCostColumn ? 3 : 2}">Credit card payments add a 2.9% processing fee. ACH (bank transfer) has no fee.</td>
+            </tr>`,
   ].join("");
 }
 

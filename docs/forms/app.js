@@ -1188,12 +1188,13 @@ function togglePhoto(key, id) {
 // amount, paid }) is kept in the draft (saved at once when it changes) and
 // sent back with each call, so n8n reuses it while the amount is unchanged
 // and replaces it when it changed. n8n also keeps the link on the deal
-// (form_payment_link), so a lost draft or another device still finds it.
+// (a "bal:<id>|<amount>" entry in payment_link_ids), so a lost draft or
+// another device still finds it.
 // Submit deletes an unpaid link if the final choice is check or "coming
 // later". A paid link is never touched. The check itself is recorded on
 // submit.
 const PAYMENT_METHODS = [
-  { value: "card", label: "Credit card", online: true },
+  { value: "card", label: "Credit card", online: true, note: "Adds a 2.9% processing fee. ACH has no fee." },
   { value: "ach", label: "ACH (bank transfer)", online: true },
   { value: "check", label: "Check" },
   { value: "later", label: "Payment coming later" },
@@ -2493,7 +2494,7 @@ function paymentFieldHtml(field, label, error) {
     <label class="checklist__item">
       <input type="radio" name="payment-method-${key}" id="field-${key}-method-${i}" data-action="set-payment-method"
         data-key="${key}" value="${m.value}" ${pay.method === m.value ? "checked" : ""} />
-      <span>${escapeHtml(m.label)}</span>
+      <span>${escapeHtml(m.label)}${m.note ? `<span class="checklist__detail">${escapeHtml(m.note)}</span>` : ""}</span>
     </label>`).join("");
 
   let detail = "";
@@ -2509,7 +2510,7 @@ function paymentFieldHtml(field, label, error) {
           </div>
           <p class="checklist__detail">${pay.link.paid
             ? "The customer has paid through this link."
-            : "Open it for the customer to pay by card or bank account (ACH). One payment only. This turns green by itself once they've paid."}</p>
+            : "Open it for the customer to pay by card (adds a 2.9% processing fee) or bank account (ACH, no fee). One payment only. This turns green by itself once they've paid."}</p>
           <div class="voice__row">
             <a href="${escapeHtml(paymentPageUrl(pay.link.url))}" target="_blank" rel="noopener noreferrer" class="btn ${pay.link.paid ? "btn--muted" : "btn--primary"}">Open the payment page</a>
             ${pay.link.paid ? "" : `<button type="button" class="btn btn--muted" data-action="open-payment-qr" aria-haspopup="dialog">Show QR code</button>`}
