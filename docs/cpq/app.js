@@ -496,8 +496,10 @@ async function fetchDepositStatus(dealId) {
 // The last successfully-verified Google ID token, kept so an offline
 // returning visitor isn't stranded on the sign-in screen (see boot section).
 // Store logic and the full explanation of why it exists live in
-// createSessionStore() in ../globals/google-auth.js. The key is unchanged
-// from before that move, so existing sessions carry over.
+// createSessionStore() in ../globals/google-auth.js. The session is shared
+// with /forms (one key for the whole origin), so signing in to either app
+// signs in to both; "cpq-google-last-session" is the old per-app key, read
+// once and migrated so existing sessions carry over.
 const googleSession = CamoAuth.createSessionStore("cpq-google-last-session");
 
 // The endpoint returns raw sheet-shaped rows (snake_case, comma-joined SKU
@@ -1211,6 +1213,13 @@ async function authenticateWithGoogle(idToken, isStoredSessionReplay = false) {
     googleSession.store(idToken, state.userEmail, state.userName);
     resolveInitialStep();
   } catch (e) {
+    if (e.code === "unauthorized" && isStoredSessionReplay && !CamoAuth.isTokenExpired(idToken)) {
+      // The shared session (see googleSession) holds an in-date token that
+      // /forms accepted but the CPQ's allowlist rejects. Leave it alone so
+      // the forms stay signed in, and just show the sign-in screen here.
+      state.authError = e.message;
+      return;
+    }
     if (e.code === "unauthorized") {
       // Don't let a rejected/expired account keep unlocking offline replay.
       googleSession.clear();

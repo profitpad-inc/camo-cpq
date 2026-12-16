@@ -58,30 +58,50 @@
   //
   // That path needs a live network round-trip to Google, though, so it can't
   // work offline. The last successfully-verified token is kept in localStorage
-  // (one key per app, passed in here) purely so an offline returning visitor
-  // isn't stranded on the sign-in screen: if the app boots offline and finds
-  // one, boot() replays it straight into the app's onCredential() without
-  // going through Google at all. The app's fetch then fails over the network
-  // (there's no connection to n8n either) and the service worker's cache
-  // fallback serves the last successful response instead, see
-  // service-worker.js. Because that path never actually reaches n8n, it
-  // doesn't matter that the replayed token may have since expired; it's only
-  // there so the fetch has *a* header to send. Whenever the app is online,
-  // this stored value is never trusted on its own, n8n re-verifies it on
-  // every request like any fresh token.
-  function createSessionStore(key) {
+  // purely so an offline returning visitor isn't stranded on the sign-in
+  // screen: if the app boots offline and finds one, boot() replays it
+  // straight into the app's onCredential() without going through Google at
+  // all. The app's fetch then fails over the network (there's no connection
+  // to n8n either) and the service worker's cache fallback serves the last
+  // successful response instead, see service-worker.js. Because that path
+  // never actually reaches n8n, it doesn't matter that the replayed token may
+  // have since expired; it's only there so the fetch has *a* header to send.
+  // Whenever the app is online, this stored value is never trusted on its
+  // own, n8n re-verifies it on every request like any fresh token.
+  //
+  // Every app on this origin shares ONE key, so signing in to the CPQ also
+  // signs you in to /forms and vice versa (and signing out of one signs out
+  // of both). Both apps use the same GOOGLE_CLIENT_ID, so the same ID token
+  // is valid for either backend. Each app passes its old per-app key as
+  // `legacyKeys` so a session stored before the keys were merged is picked
+  // up once, moved to the shared key, and not lost.
+  const SHARED_SESSION_KEY = "camo-google-last-session";
+
+  function createSessionStore(...legacyKeys) {
+    function removeLegacy() {
+      for (const k of legacyKeys) localStorage.removeItem(k);
+    }
     return {
       load() {
         try {
-          const raw = localStorage.getItem(key);
-          return raw ? JSON.parse(raw) : null;
+          const raw = localStorage.getItem(SHARED_SESSION_KEY);
+          if (raw) return JSON.parse(raw);
+          for (const k of legacyKeys) {
+            const legacy = localStorage.getItem(k);
+            if (!legacy) continue;
+            localStorage.setItem(SHARED_SESSION_KEY, legacy);
+            removeLegacy();
+            return JSON.parse(legacy);
+          }
+          return null;
         } catch {
           return null;
         }
       },
       store(idToken, email, name) {
         try {
-          localStorage.setItem(key, JSON.stringify({ idToken, email, name }));
+          localStorage.setItem(SHARED_SESSION_KEY, JSON.stringify({ idToken, email, name }));
+          removeLegacy();
         } catch {
           // localStorage unavailable (private browsing, quota, etc.); sign-in
           // still works, offline replay just won't be available on this device.
@@ -89,12 +109,26 @@
       },
       clear() {
         try {
-          localStorage.removeItem(key);
+          localStorage.removeItem(SHARED_SESSION_KEY);
+          removeLegacy();
         } catch {
           // ignore
         }
       },
     };
+  }
+
+  // True when the token's own `exp` claim has passed (or can't be read).
+  // Client-side only, not verification. Apps use it on a stored-session
+  // replay that came back 401: an expired token means plain expiry (clear
+  // the shared session and reload into a silent re-sign-in), while a token
+  // that is still in date means this app's allowlist rejected an account the
+  // OTHER app accepted. In that case the shared session is left alone so the
+  // other app stays signed in, and this app just shows its sign-in screen.
+  function isTokenExpired(idToken) {
+    const exp = decodeIdTokenPayload(idToken)?.exp;
+    if (!exp) return true;
+    return exp * 1000 <= Date.now() + 30 * 1000;
   }
 
   function gisReady() {
@@ -280,6 +314,7 @@
     decodeIdTokenPayload,
     splitFullName,
     createSessionStore,
+    isTokenExpired,
     boot,
     renderButton,
     disableAutoSelect,

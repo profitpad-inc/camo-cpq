@@ -11,7 +11,7 @@
 // path for the same reason: a relative "./service-worker.js" resolves
 // differently depending on whether the *page's own* URL has a trailing
 // slash, so it can silently 404 rather than always finding this file.
-const CACHE_NAME = "cpq-v2-cache-v7";
+const CACHE_NAME = "cpq-v2-cache-v8";
 
 // Only pre-cache the app shell — sheets data is cached at runtime on first load.
 // Keeping external URLs out of PRECACHE_URLS prevents a single fetch failure

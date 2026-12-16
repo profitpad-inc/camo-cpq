@@ -64,6 +64,9 @@ function emptyVoices() {
 const FIELD_NO_AUTOFILL_ATTRS =
   'autocomplete="off" data-lpignore="true" data-1p-ignore="true" data-bwignore="true" data-dashlane-ignore="true" data-form-type="other"';
 
+// Shared with the CPQ (one key for the whole origin, see createSessionStore
+// in ../globals/google-auth.js), so signing in to either app signs in to
+// both. SESSION_STORAGE_KEY is the old per-app key, migrated on first load.
 const sessionStore = CamoAuth.createSessionStore(SESSION_STORAGE_KEY);
 
 const urlParams = new URLSearchParams(window.location.search);
@@ -280,6 +283,13 @@ async function authenticate(idToken, isReplay) {
       loadRecord(initialRecordType, initialRecordId);
     }
   } catch (e) {
+    if (e.code === "unauthorized" && isReplay && !CamoAuth.isTokenExpired(idToken)) {
+      // The shared session holds an in-date token the CPQ accepted but the
+      // forms allowlist rejects. Leave it alone so the CPQ stays signed in,
+      // and just show the sign-in screen here.
+      state.authError = e.message;
+      return;
+    }
     if (e.code === "unauthorized") {
       sessionStore.clear();
       if (isReplay) {
