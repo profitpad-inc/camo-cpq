@@ -97,6 +97,10 @@ const state = {
   searchLoading: false,
   searchError: null,
   searchResults: [],
+  // "<type>:<query>" of the last search that finished, so "Nothing found"
+  // only shows for a search that actually ran (not for a URL record ID that
+  // is just sitting in the box while it loads).
+  searchedFor: null,
   recordLoading: false,
   recordError: null,
 
@@ -107,6 +111,10 @@ const state = {
   // the deal's line items, [{ sku, name, quantity }]: [] when it has none,
   // null when unknown (tickets, or the lookup couldn't read them)
   lineItems: null,
+  // the record's HubSpot owner, { name, email }, shown on the PDF cover as
+  // the customer's California Mobility contact; null when it has none or the
+  // lookup didn't return one (older lookup workflow, or the owner read failed)
+  owner: null,
   formType: null,
 
   // the form
@@ -402,6 +410,7 @@ function setSearchQuery(value) {
 
 async function runSearch() {
   const seq = ++searchSeq;
+  const searchKey = `${state.pickType}:${state.searchQuery.trim()}`;
   state.searchLoading = true;
   state.searchError = null;
   render();
@@ -411,6 +420,7 @@ async function runSearch() {
     });
     if (seq !== searchSeq) return;
     state.searchResults = Array.isArray(data.results) ? data.results : [];
+    state.searchedFor = searchKey;
   } catch (e) {
     if (seq !== searchSeq) return;
     state.searchResults = [];
@@ -444,6 +454,7 @@ function openRecord(data) {
   state.contact = data.contact || null;
   state.company = data.company || null;
   state.lineItems = Array.isArray(data.line_items) ? data.line_items : null;
+  state.owner = data.owner && (data.owner.name || data.owner.email) ? data.owner : null;
   state.formType = FORM_FOR_RECORD_TYPE[data.record.type];
   state.values = prefillValues();
   state.errors = {};
@@ -523,15 +534,16 @@ function manufacturerFromProduct() {
   return hit ? hit.manufacturer : dealProductWords().split(" ")[0] || "";
 }
 
-// Remotes on the deal's line items: the summed quantity of every line whose
-// SKU contains "remote" (any case). "0" when the deal has line items but no
-// remote; blank when it has no line items or they couldn't be read.
+// Every stairlift (Bruno and Access BDD) comes with FORM_REMOTES_INCLUDED
+// remotes; add-on remotes on the deal's line items (every line whose SKU
+// contains "remote", any case, quantities summed) come on top. With no line
+// items, or when they couldn't be read, it's just the included count.
 function remotesFromLineItems() {
-  if (!state.lineItems || state.lineItems.length === 0) return "";
-  const total = state.lineItems
+  const included = Number(window.FORM_REMOTES_INCLUDED) || 0;
+  const addOns = (state.lineItems || [])
     .filter((li) => /remote/i.test(li.sku || ""))
     .reduce((sum, li) => sum + (Number(li.quantity) || 0), 0);
-  return String(total);
+  return String(included + addOns);
 }
 
 function resolvePrefillPart(path) {
@@ -1391,6 +1403,13 @@ function loadLogoBytes() {
 }
 loadLogoBytes();
 
+// The cover's "Your California Mobility contact": the deal's (or ticket's)
+// owner in HubSpot, or the signed-in tech when the record has no owner.
+function pdfContact() {
+  if (state.owner) return { name: state.owner.name || "", email: state.owner.email || "" };
+  return { name: state.userName || "", email: state.userEmail || "" };
+}
+
 // signedAt null builds the unsigned preview shown on the review page: no
 // signature image and no signed date, everything else as the real copy.
 async function buildPdf(signedAt) {
@@ -1411,6 +1430,7 @@ async function buildPdf(signedAt) {
       signedAtDisplay: preview ? "" : formatSignedAt(signedAt),
     },
     tech: { name: state.userName || "", email: state.userEmail || "" },
+    contact: pdfContact(),
     company: window.FORM_COMPANY,
     warranty: window.FORM_WARRANTY,
     logoBytes: await loadLogoBytes(),
@@ -1615,13 +1635,13 @@ function pickHtml() {
     results = `<div class="panel__loading"><span class="spinner" aria-hidden="true"></span>Searching…</div>`;
   } else if (state.searchError) {
     results = `<p class="form-error">${escapeHtml(state.searchError)}</p>`;
-  } else if (trimmed.length >= 2 && state.searchResults.length === 0) {
+  } else if (trimmed.length >= 2 && state.searchResults.length === 0 && state.searchedFor === `${state.pickType}:${trimmed}`) {
     results = `<p class="muted-text">Nothing found for "${escapeHtml(trimmed)}".</p>`;
   } else if (state.searchResults.length) {
     results = `<div class="stack-2 deal-results">${state.searchResults.map(searchResultHtml).join("")}</div>`;
   }
   const formTitle = window.FORM_DEFS[FORM_FOR_RECORD_TYPE[state.pickType]].title;
-  const placeholder = state.pickType === "deal" ? "Search by deal name or record ID…" : "Search by ticket subject or ticket ID…";
+  const placeholder = state.pickType === "deal" ? "Search by deal name or record ID…" : "Search by subject, customer, contact, deal or ticket ID…";
 
   return `
     <div class="login-card login-card--wide">

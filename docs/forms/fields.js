@@ -7,8 +7,7 @@
 // must keep its key. Keys pdf.js reads:
 //   both:     customer_name, customer_phone, customer_email, street, city,
 //             state, zip, product, manufacturer, serial_numbers, job_date,
-//             technician, warranty_registration, warranty_confirmation,
-//             warranty_term_<component key> (see FORM_WARRANTY)
+//             technician, warranty_term_<component key> (see FORM_WARRANTY)
 //   install:  stairlift_type, remotes_provided, install_verification,
 //             customer_checklist
 //   service:  warranty_start, warranty_coverage, reported_issue, cause,
@@ -53,11 +52,11 @@
 //                                        that product name, see
 //                                        FORM_STAIRLIFT_TYPE_KEYWORDS; blank
 //                                        when none match
-//                 "$remotes"             how many remotes are on the deal's
-//                                        line items (lines whose SKU contains
-//                                        "remote", quantities summed); "0"
-//                                        when it has line items but no
-//                                        remote, blank when it has none
+//                 "$remotes"             FORM_REMOTES_INCLUDED plus any add-on
+//                                        remotes on the deal's line items
+//                                        (lines whose SKU contains "remote",
+//                                        quantities summed); just the
+//                                        included count when it has none
 //                 "$warrantyTerm:<key>"  the term for that component from
 //                                        FORM_WARRANTY.termsByManufacturer
 //               or an array of those, joined with a space (blank parts skipped).
@@ -72,8 +71,8 @@ window.FORM_COMPANY = {
   website: "www.camobility.com",
   footerNote: "Retain for warranty and service records.",
   // UNCONFIRMED: the templates leave this as "[phone number]". Until it's set
-  // the PDF leaves the Service Phone box empty and words the warranty claim
-  // and future-service lines without a number.
+  // the PDF leaves the Service Phone box empty and words the future-service
+  // line without a number.
   servicePhone: "",
   acknowledgment: {
     install:
@@ -103,6 +102,10 @@ window.FORM_MANUFACTURER_KEYWORDS = [
   { keyword: "HomeGlide", manufacturer: "Access BDD" },
 ];
 
+// Remotes that come with every stairlift, before any add-on remotes on the
+// deal (confirmed with Dominic for both Bruno and Access BDD, 2026-12-16).
+window.FORM_REMOTES_INCLUDED = 2;
+
 // The warranty page. Terms are years ("1", "5") or "Lifetime".
 window.FORM_WARRANTY = {
   components: [
@@ -122,7 +125,6 @@ window.FORM_WARRANTY = {
     "Damage caused by user error or misuse (voids the warranty)",
     "Service trips, batteries and parts after the warranty period expires",
   ],
-  claimNote: "Have your product's serial number and installation date ready.",
   manufacturerNote: "Manufacturer coverage is subject to the manufacturer's verification, product registration and warranty terms.",
 };
 
@@ -170,8 +172,6 @@ window.FORM_DEFS = {
       {
         title: "Warranty",
         fields: [
-          { key: "warranty_registration", label: "Manufacturer warranty registration", type: "select", options: ["Registered by CMI", "Customer to register"], half: true },
-          { key: "warranty_confirmation", label: "Registration confirmation #", type: "text", half: true },
           ...warrantyFields(),
         ],
       },
@@ -265,8 +265,6 @@ window.FORM_DEFS = {
       {
         title: "Warranty",
         fields: [
-          { key: "warranty_registration", label: "Manufacturer warranty registration", type: "select", options: ["Registered by CMI", "Customer to register"], half: true },
-          { key: "warranty_confirmation", label: "Registration confirmation #", type: "text", half: true },
           ...warrantyFields(),
         ],
       },

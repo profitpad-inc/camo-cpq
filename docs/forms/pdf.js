@@ -11,7 +11,9 @@
 //   notes      [{ label, text }], non-empty notes in order
 //   photos     [{ dataUrl }] JPEG or PNG data URLs, at most 4 are used
 //   signature  { pngDataUrl, name, relationship, signedAtIso, signedAtDisplay }
-//   tech       { name, email }
+//   tech       { name, email }, the signed-in tech (the "completed by" line)
+//   contact    { name, email }, the cover's California Mobility contact (the
+//              record's HubSpot owner, or the tech when it has none)
 //   company    window.FORM_COMPANY
 //   warranty   window.FORM_WARRANTY
 //   logoBytes  ArrayBuffer of the logo PNG, or null for a text header
@@ -515,16 +517,6 @@
             { label: "Warranty start (original installation date)", value: fmtDateValue(v.warranty_start) },
             { label: "Date of service", value: fmtDateValue(v.job_date) },
           ]);
-      boxRow([{
-        label: "Manufacturer warranty registration",
-        custom: (x, bottom, w2) => {
-          const end = choices(["Registered by CMI", "Customer to register"], [v.warranty_registration], x + 9, bottom + 9, { gap: 24 });
-          T("Confirmation #", end + 6, bottom + 9, { size: 8, color: C.soft });
-          const bx = end + 6 + width("Confirmation #", 8) + 8;
-          rrect(bx, bottom + 4, x + w2 - 8 - bx, 17, 4, { color: C.white, borderColor: C.boxBorder, borderWidth: 0.75 });
-          T(clip(v.warranty_confirmation || "", x + w2 - 8 - bx - 10, 10), bx + 5, bottom + 9, { size: 10 });
-        },
-      }]);
 
       heading("Coverage status");
       const RH = 22;
@@ -564,10 +556,6 @@
       exLines.forEach((line, i) => T(line, ML + 10, y - 16 - i * 13.5, { size: 9.5 }));
       y -= exH + 12;
 
-      heading("How to make a warranty claim");
-      para(phone ? `Contact California Mobility at ${phone}.` : "Contact California Mobility.", { size: 10.5 });
-      para(w.claimNote, { size: 10.5 });
-      y -= 4;
       para(w.manufacturerNote, { size: 7.5, f: italic, color: C.soft });
     }
 
@@ -758,8 +746,8 @@
 
       heading("Your California Mobility contact");
       boxRow([
-        { label: "CMI contact", value: data.tech.name },
-        { label: "Phone / email", value: data.tech.email },
+        { label: "CMI contact", value: (data.contact || data.tech).name },
+        { label: "Phone / email", value: (data.contact || data.tech).email },
         { label: "Service phone", value: phone, bold: true },
       ]);
     }
