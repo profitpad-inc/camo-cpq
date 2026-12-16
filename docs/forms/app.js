@@ -2155,7 +2155,7 @@ function pickHtml() {
   } else if (state.searchError) {
     results = `<p class="form-error">${escapeHtml(state.searchError)}</p>`;
   } else if (trimmed.length >= 2 && state.searchResults.length === 0 && state.searchedFor === `${state.pickType}:${trimmed}`) {
-    results = `<p class="muted-text">Nothing found for "${escapeHtml(trimmed)}".</p>`;
+    results = `<p class="muted-text search-empty">Nothing found for "${escapeHtml(trimmed)}".</p>`;
   } else if (state.searchResults.length) {
     results = `<div class="stack-2 deal-results">${state.searchResults.map(searchResultHtml).join("")}</div>`;
   }

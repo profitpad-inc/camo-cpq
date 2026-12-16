@@ -755,3 +755,7 @@ dt .notes-badge {
   outline-offset: 2px;
   border-radius: 2px;
 }
+
+.search-empty {
+  margin-top: 0.75rem;
+}
