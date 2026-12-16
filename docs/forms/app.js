@@ -970,7 +970,12 @@ async function startRecording(kind) {
 
   recordingStream = stream;
   recordedChunks = [];
-  const recorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
+  // 32 kbps is plenty for speech and keeps the upload to transcribe small on a
+  // phone connection (the browser default is several times that). Browsers
+  // that ignore audioBitsPerSecond just record at their own rate.
+  const recorderOptions = { audioBitsPerSecond: 32000 };
+  if (mime) recorderOptions.mimeType = mime;
+  const recorder = new MediaRecorder(stream, recorderOptions);
   mediaRecorder = recorder;
   recorder.ondataavailable = (e) => {
     if (e.data && e.data.size) recordedChunks.push(e.data);
@@ -1671,13 +1676,16 @@ function pickHtml() {
 
 function recordBannerHtml() {
   const form = currentForm();
-  const parts = [`${RECORD_TYPE_LABEL[state.record.type]} ID ${state.record.id}`];
-  if (state.contact) parts.push([state.contact.firstname, state.contact.lastname].filter(Boolean).join(" "));
+  // The record ID links to its HubSpot page in a new tab.
+  const idText = escapeHtml(`${RECORD_TYPE_LABEL[state.record.type]} ID ${state.record.id}`);
+  const recordUrl = hubspotRecordUrl(state.record.type, state.record.id);
+  const parts = [recordUrl ? `<a href="${escapeHtml(recordUrl)}" target="_blank" rel="noopener noreferrer">${idText}</a>` : idText];
+  if (state.contact) parts.push(escapeHtml([state.contact.firstname, state.contact.lastname].filter(Boolean).join(" ")));
   return `
     <div class="deal-banner">
       <div class="deal-banner__text">
         <strong>${escapeHtml(form.title)}</strong> for ${escapeHtml(recordDisplayName())}
-        <div class="muted-text">${escapeHtml(parts.filter(Boolean).join(" · "))}</div>
+        <div class="muted-text">${parts.filter(Boolean).join(" · ")}</div>
       </div>
       ${state.step === "fill" ? `<button type="button" class="btn btn--muted deal-banner__change" data-action="change-record">Change</button>` : ""}
     </div>
