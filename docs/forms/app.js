@@ -1138,6 +1138,12 @@ async function transcribe(kind) {
   body.append("audio", voice.blob, audioFileName(voice.mime, kind));
   body.append("form_type", state.formType || "");
   body.append("note_type", kind);
+  // Spelling hints for the transcriber: the customer's name and the deal's
+  // line item names, so they come out right on the first try.
+  body.append("contact_first_name", state.contact?.firstname || "");
+  body.append("contact_last_name", state.contact?.lastname || "");
+  const itemNames = [...new Set((state.lineItems || []).map((li) => String(li.name || "").trim()).filter(Boolean))];
+  body.append("line_item_names", JSON.stringify(itemNames));
   try {
     const data = await api("transcribe", { method: "POST", body });
     // The note may have been deleted or re-recorded while this was running.
@@ -1847,7 +1853,7 @@ function voiceHtml(kind) {
         <canvas id="voice-meter" class="voice__meter" aria-hidden="true"></canvas>
       </div>
       <div class="voice__row">
-        <button type="button" class="btn btn--primary" data-action="stop-recording">Stop</button>
+        <button type="button" class="btn btn--primary" data-action="stop-recording">Done</button>
         <button type="button" class="btn btn--muted" data-action="restart-recording">Restart</button>
         <button type="button" class="btn btn--muted" data-action="cancel-recording">Cancel</button>
       </div>`;
