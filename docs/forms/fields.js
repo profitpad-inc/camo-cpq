@@ -46,7 +46,9 @@
 //                 "$product"             the deal's stairlift_model, readable
 //                                        ("Bruno_Elite_CRE_2110_E" ->
 //                                        "Bruno Elite CRE 2110 E")
-//                 "$manufacturer"        the first word of that ("Bruno")
+//                 "$manufacturer"        from keywords in that product name,
+//                                        see FORM_MANUFACTURER_KEYWORDS;
+//                                        otherwise its first word ("Bruno")
 //                 "$stairliftType"       Straight or Curved, from keywords in
 //                                        that product name, see
 //                                        FORM_STAIRLIFT_TYPE_KEYWORDS; blank
@@ -91,6 +93,14 @@ window.FORM_STAIRLIFT_TYPE_KEYWORDS = [
   { keyword: "CRE", type: "Curved" },
   { keyword: "FlowX", type: "Curved" },
   { keyword: "HomeGlide", type: "Straight" },
+];
+
+// Product name keywords for the "$manufacturer" prefill, matched the same way
+// as FORM_STAIRLIFT_TYPE_KEYWORDS. When none match, the manufacturer is the
+// product name's first word ("Bruno Elite" -> "Bruno").
+window.FORM_MANUFACTURER_KEYWORDS = [
+  { keyword: "FlowX", manufacturer: "Access BDD" },
+  { keyword: "HomeGlide", manufacturer: "Access BDD" },
 ];
 
 // The warranty page. Terms are years ("1", "5") or "Lifetime".

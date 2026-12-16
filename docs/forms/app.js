@@ -92,7 +92,8 @@ const state = {
 
   // record picker
   pickType: initialRecordType || "deal",
-  searchQuery: "",
+  // A record ID from the URL shows in the search box while it loads.
+  searchQuery: initialRecordId || "",
   searchLoading: false,
   searchError: null,
   searchResults: [],
@@ -501,14 +502,25 @@ function dealProductWords() {
 
 // Straight/Curved from keywords in the product name (FORM_STAIRLIFT_TYPE_KEYWORDS
 // in fields.js), blank when nothing matches.
-function stairliftTypeFromProduct() {
+// First entry of a keyword list (see FORM_STAIRLIFT_TYPE_KEYWORDS) whose
+// keyword matches the deal's product name, or undefined.
+function productKeywordMatch(list) {
   const words = dealProductWords().toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   const squashed = words.join("");
-  const hit = (window.FORM_STAIRLIFT_TYPE_KEYWORDS || []).find(({ keyword }) => {
+  return (list || []).find(({ keyword }) => {
     const k = keyword.toLowerCase().replace(/[^a-z0-9]/g, "");
     return k.length <= 3 ? words.includes(k) : squashed.includes(k);
   });
+}
+
+function stairliftTypeFromProduct() {
+  const hit = productKeywordMatch(window.FORM_STAIRLIFT_TYPE_KEYWORDS);
   return hit ? hit.type : "";
+}
+
+function manufacturerFromProduct() {
+  const hit = productKeywordMatch(window.FORM_MANUFACTURER_KEYWORDS);
+  return hit ? hit.manufacturer : dealProductWords().split(" ")[0] || "";
 }
 
 // Remotes on the deal's line items: the summed quantity of every line whose
@@ -526,11 +538,11 @@ function resolvePrefillPart(path) {
   if (path === "$today") return todayInput();
   if (path === "$user") return state.userName || state.userEmail || "";
   if (path === "$product") return dealProductWords();
-  if (path === "$manufacturer") return dealProductWords().split(" ")[0] || "";
+  if (path === "$manufacturer") return manufacturerFromProduct();
   if (path === "$stairliftType") return stairliftTypeFromProduct();
   if (path === "$remotes") return remotesFromLineItems();
   if (path.startsWith("$warrantyTerm:")) {
-    const terms = window.FORM_WARRANTY.termsByManufacturer[dealProductWords().split(" ")[0]] || {};
+    const terms = window.FORM_WARRANTY.termsByManufacturer[manufacturerFromProduct()] || {};
     return terms[path.slice("$warrantyTerm:".length)] || "";
   }
   const [source, ...rest] = path.split(".");
