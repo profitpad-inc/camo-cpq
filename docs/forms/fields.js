@@ -8,7 +8,8 @@
 //   both:     customer_name, customer_phone, customer_email, street, city,
 //             state, zip, product, manufacturer, serial_numbers, job_date,
 //             technician, warranty_term_<component key> (see FORM_WARRANTY)
-//   install:  stairlift_type, remotes_provided, install_verification,
+//   install:  units (in place of product, manufacturer, serial_numbers and
+//             stairlift_type), remotes_provided, install_verification,
 //             customer_checklist
 //   service:  warranty_start, warranty_coverage, reported_issue, cause,
 //             work_performed, result, follow_up, unit_status
@@ -28,7 +29,16 @@
 //   key         unique within the form, used in the submit payload
 //   label
 //   type        "text" | "textarea" | "date" | "select" | "checklist" | "tel" |
-//               "email" | "number" | "photos"
+//               "email" | "number" | "photos" | "units" | "payment"
+//               "units" is the install form's list of stairlifts, one entry
+//               per unit installed: [{ product, manufacturer, serial_numbers,
+//               stairlift_type }], with Add / Remove on the form. Its
+//               typeOptions are the stairlift_type choices.
+//               "payment" is the install form's payment type: { method:
+//               card | ach | check | later, check_amount, check_number,
+//               link }. Card or ACH makes a HubSpot payment link for the
+//               deal's Amount Outstanding (n8n camo-forms/payment-link), see
+//               PAYMENT_METHODS in app.js. Not on the PDF.
 //   options     for "select" and "checklist": strings, or for a checklist
 //               { label, detail, pdfLabel } where detail is the small print
 //               under the item and pdfLabel replaces the label on the PDF.
@@ -52,6 +62,19 @@
 //                                        that product name, see
 //                                        FORM_STAIRLIFT_TYPE_KEYWORDS; blank
 //                                        when none match
+//                 "$units"               for a "units" field: one entry per
+//                                        stairlift line item on the deal
+//                                        (quantity 2 = two entries, matched
+//                                        by FORM_REMOTES.stairliftSku), named
+//                                        after the line item; the deal's
+//                                        stairlift_model dropdown is ignored
+//                                        then. With no stairlift line items,
+//                                        one entry from stairlift_model.
+//                                        Manufacturer and type come from each
+//                                        name like "$manufacturer" and
+//                                        "$stairliftType"; the deal's
+//                                        serial_numbers go one per entry when
+//                                        the counts match, else all on the first.
 //                 "$remotes"             from the deal's line items:
 //                                        FORM_REMOTES_INCLUDED per stairlift
 //                                        plus every add-on remote, see
@@ -63,7 +86,9 @@
 //               The value stays editable either way.
 //   half        true to sit side by side with the next half field on wide screens
 //   placeholder optional input placeholder
-//   max         for "photos": how many (the PDF has room for 4)
+//   max         for "photos": how many can be picked (the PDF has room for
+//               4). Photos are picked from the deal's CompanyCam project
+//               (eval_photos_link), never uploaded in the form
 
 // Company details printed on every PDF.
 window.FORM_COMPANY = {
@@ -181,10 +206,8 @@ window.FORM_DEFS = {
       {
         title: "Stairlift",
         fields: [
-          { key: "product", label: "Product", type: "text", required: true, prefill: "$product" },
-          { key: "manufacturer", label: "Manufacturer", type: "text", required: true, prefill: "$manufacturer", half: true },
-          { key: "serial_numbers", label: "Serial numbers", type: "text", required: true, prefill: "record.serial_numbers", half: true },
-          { key: "stairlift_type", label: "Stairlift type", type: "select", required: true, options: ["Straight", "Curved", "Outdoor"], prefill: "$stairliftType", half: true },
+          // One entry per stairlift installed, see the "units" type above.
+          { key: "units", label: "Stairlifts", type: "units", required: true, prefill: "$units", typeOptions: ["Straight", "Curved", "Outdoor"] },
           { key: "remotes_provided", label: "Remotes provided", type: "number", prefill: "$remotes", half: true },
           { key: "job_date", label: "Date of installation", type: "date", required: true, prefill: "$today", half: true },
           { key: "technician", label: "Technician", type: "text", required: true, prefill: "$user", half: true },
@@ -241,6 +264,15 @@ window.FORM_DEFS = {
         title: "Photos",
         fields: [
           { key: "photos", label: "Installed stairlift, landings, power supply, serial label", type: "photos", max: 4 },
+        ],
+      },
+      {
+        title: "Payment",
+        // Shown after the Notes panel instead of with the other sections.
+        afterNotes: true,
+        fields: [
+          // See the "payment" type above. Not on the PDF.
+          { key: "payment", label: "Payment type", type: "payment", required: true },
         ],
       },
     ],

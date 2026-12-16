@@ -164,6 +164,12 @@
     const subtitle = [serviceType, fmtDateValue(v.job_date)].filter(Boolean);
     const address = [v.street, v.city, [v.state, v.zip].filter(Boolean).join(" ")].map((s) => (s || "").trim()).filter(Boolean).join(", ");
     const phone = (data.company.servicePhone || "").trim();
+    // The stairlifts: the install form's units list (one per stairlift
+    // installed), else the single product fields (service form).
+    const units = Array.isArray(v.units) && v.units.length
+      ? v.units
+      : [{ product: v.product, manufacturer: v.manufacturer, serial_numbers: v.serial_numbers, stairlift_type: v.stairlift_type }];
+    const multi = units.length > 1;
 
     // page bookkeeping: [{ page, title }] and the first page of each section
     const pages = [];
@@ -441,13 +447,21 @@
         { label: isInstall ? "Date of installation" : "Date of service", value: fmtDateValue(v.job_date) },
         { label: "Technician", value: v.technician },
       ]);
-      boxRow([{ label: "Product", value: v.product }, { label: "Serial numbers", value: v.serial_numbers }]);
+      if (multi) {
+        units.forEach((u, i) => boxRow([
+          { label: `Stairlift ${i + 1}`, value: u.product, w: 1.5 },
+          { label: "Serial number", value: u.serial_numbers, w: 0.8 },
+          { label: "Type", value: u.stairlift_type, w: 0.6 },
+        ]));
+      } else {
+        boxRow([{ label: "Product", value: v.product }, { label: "Serial numbers", value: v.serial_numbers }]);
+      }
 
       if (isInstall) {
         heading("Installation details");
         const notes = (data.notes || []).map((n) => (data.notes.length > 1 ? `${n.label}:\n${n.text}` : n.text)).join("\n\n");
         labelTable([
-          { label: "Stairlift type", h: 28, draw: (x, top) => choices(["Straight", "Curved", "Outdoor"], [v.stairlift_type], x, top - 17) },
+          { label: "Stairlift type", h: 28, draw: (x, top) => choices(["Straight", "Curved", "Outdoor"], units.map((u) => u.stairlift_type), x, top - 17) },
           {
             label: "Remotes provided",
             h: 28,
@@ -503,11 +517,11 @@
       const start = parseDate(isInstall ? v.job_date : v.warranty_start);
       startSection("warranty", "Warranty coverage");
       heading("Warranty summary");
-      boxRow([
-        { label: "Manufacturer", value: v.manufacturer, w: 1 },
-        { label: "Product", value: v.product, w: 1.1 },
-        { label: "Serial numbers", value: v.serial_numbers, w: 1 },
-      ]);
+      units.forEach((u, i) => boxRow([
+        { label: "Manufacturer", value: u.manufacturer, w: 1 },
+        { label: multi ? `Stairlift ${i + 1}` : "Product", value: u.product, w: 1.1 },
+        { label: multi ? "Serial number" : "Serial numbers", value: u.serial_numbers, w: 1 },
+      ]));
       boxRow(isInstall
         ? [
             { label: "Warranty start (installation date)", value: fmtDateValue(v.job_date) },
@@ -593,10 +607,22 @@
     }
 
     function ackRows() {
+      // Several stairlifts share one box, a line each, so the
+      // acknowledgment and signature still fit on the sign-off page.
+      if (multi) {
+        const lines = units.map((u, i) => `${i + 1}.  ${(u.product || "").trim()}${u.serial_numbers ? `  (serial ${u.serial_numbers.trim()})` : ""}`);
+        return [
+          [{ label: `Stairlifts (${units.length})`, value: lines.join("\n") }],
+          [
+            { label: isInstall ? "Date of installation" : "Date of service", value: fmtDateValue(v.job_date), w: 0.8 },
+            { label: isInstall ? "Installation address" : "Service address", value: address, w: 2.3 },
+          ],
+        ];
+      }
       return [
         [
           { label: "Product", value: v.product, w: 1.5 },
-          { label: "Serial #s", value: v.serial_numbers, w: 0.8 },
+          { label: "Serial numbers", value: v.serial_numbers, w: 0.8 },
           { label: isInstall ? "Date of installation" : "Date of service", value: fmtDateValue(v.job_date), w: 0.8 },
         ],
         [{ label: isInstall ? "Installation address" : "Service address", value: address }],
@@ -692,30 +718,22 @@
     // cover that runs onto a second page simply moves everything after it.
     function coverPage() {
       startSection("cover", isInstall ? "Installation package" : "Service package");
-      // service type and copy row
-      y -= 6;
-      T("SERVICE TYPE", ML, y, { ...LABEL, size: 7.5 });
-      T(serviceType, ML + 82, y, { size: 11 });
-      T("COPY", ML + 263, y, { ...LABEL, size: 7.5 });
-      choices(["Customer", "California Mobility"], ["Customer", "California Mobility"], ML + 302, y, { gap: 24, size: 11 });
-      y -= 22;
-
       heading(isInstall ? "Customer & installation" : "Customer & service");
       boxRow([{ label: "Customer name", value: v.customer_name }, { label: "Customer phone", value: v.customer_phone }]);
       boxRow([{ label: "Customer email", value: v.customer_email }, { label: isInstall ? "Date of installation" : "Date of service", value: fmtDateValue(v.job_date) }]);
       boxRow([{ label: isInstall ? "Installation address" : "Service address", value: address }]);
-      boxRow([{ label: "Product", value: v.product }]);
+      boxRow([{ label: multi ? `Products (${units.length} stairlifts)` : "Product", value: v.product }]);
 
       heading("Package contents checklist");
       const contents = isInstall
         ? [
-            { id: "report", title: "Installation report", sub: "Product, serial #s, installation details" },
+            { id: "report", title: "Installation report", sub: "Product, serial numbers, installation details" },
             { id: "warranty", title: "Warranty coverage", sub: "Coverage, terms and covered-through dates" },
             { id: "signoff", title: "Customer sign-off / proof of delivery", sub: "Installation checklist signed by customer or representative" },
             { id: "photos", title: "Photo documentation", sub: "Installed stairlift, landings, power supply, serial label" },
           ]
         : [
-            { id: "report", title: "Service report", sub: "Product, serial #s, warranty coverage, work performed" },
+            { id: "report", title: "Service report", sub: "Product, serial numbers, warranty coverage, work performed" },
             { id: "warranty", title: "Warranty coverage", sub: "Warranty status of each component as of the service date" },
             { id: "signoff", title: "Customer sign-off", sub: "Service summary signed by customer or representative" },
           ];

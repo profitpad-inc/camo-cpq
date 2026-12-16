@@ -128,10 +128,19 @@ const state = {
   voices: emptyVoices(),
   notesTab: "tech",
 
-  // photos per "photos" field: { [key]: [{ dataUrl }] }. Kept in memory
-  // only, like the recordings: too big for the localStorage draft.
+  // picked CompanyCam photos per "photos" field:
+  // { [key]: [{ id, thumb, dataUrl, status: loading|done|error, error }] }.
+  // The draft keeps only the ids and thumbnails; the images are fetched
+  // again on restore (too big for the localStorage draft).
   photos: {},
   photoNotice: null,
+  // the deal's CompanyCam project photos to pick from, see companyCamProject()
+  companyCam: emptyCompanyCam(),
+  // "Review and sign" is waiting for picked photos still downloading
+  preparingPhotos: false,
+  // the payment link call in flight and the deal's Amount Outstanding, see
+  // paymentLinkRequest(); the link itself is in the payment field's value
+  payLink: emptyPayLink(),
 
   // review and sign
   signerName: "",
@@ -463,7 +472,10 @@ function openRecord(data) {
   resetAllVoices();
   state.photos = {};
   state.photoNotice = null;
+  state.companyCam = emptyCompanyCam();
   photoEpoch++;
+  state.payLink = emptyPayLink();
+  payLinkSeq++;
   state.signerName = state.values.customer_name || "";
   state.signerRelationship = "";
   state.signatureDataUrl = null;
@@ -476,12 +488,16 @@ function openRecord(data) {
   state.step = "fill";
   setRecordInUrl(data.record.type, data.record.id);
   window.scrollTo(0, 0);
+  loadCompanyCamPhotos();
+  // Photos picked before a reload come back from the draft as ids only.
+  photosFieldKeys().forEach((key) => (state.photos[key] || []).forEach((p) => fetchPhotoData(key, p.id)));
+  // The deal's Amount Outstanding, and whether a link from the draft is
+  // paid or out of date.
+  if (paymentField()) paymentLinkRequest("status");
 }
 
 function changeRecord() {
-  const leaveMessage = hasPhotos()
-    ? "Leave this form? What you've typed stays saved on this device for this record, but the photos will be lost."
-    : "Leave this form? What you've filled in stays saved on this device for this record.";
+  const leaveMessage = "Leave this form? What you've filled in stays saved on this device for this record.";
   if (isDirty() && !window.confirm(leaveMessage)) return;
   state.step = "pick";
   state.record = null;
@@ -516,12 +532,10 @@ function dealProductWords() {
   return productWords(state.record?.properties?.stairlift_model);
 }
 
-// Straight/Curved from keywords in the product name (FORM_STAIRLIFT_TYPE_KEYWORDS
-// in fields.js), blank when nothing matches.
 // First entry of a keyword list (see FORM_STAIRLIFT_TYPE_KEYWORDS) whose
-// keyword matches the deal's product name, or undefined.
-function productKeywordMatch(list) {
-  const words = dealProductWords().toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+// keyword matches a product name (the deal's by default), or undefined.
+function productKeywordMatch(list, name = dealProductWords()) {
+  const words = String(name || "").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
   const squashed = words.join("");
   return (list || []).find(({ keyword }) => {
     const k = keyword.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -529,14 +543,127 @@ function productKeywordMatch(list) {
   });
 }
 
-function stairliftTypeFromProduct() {
-  const hit = productKeywordMatch(window.FORM_STAIRLIFT_TYPE_KEYWORDS);
+// Straight/Curved from keywords in the product name (FORM_STAIRLIFT_TYPE_KEYWORDS
+// in fields.js), blank when nothing matches.
+function stairliftTypeFromProduct(name = dealProductWords()) {
+  const hit = productKeywordMatch(window.FORM_STAIRLIFT_TYPE_KEYWORDS, name);
   return hit ? hit.type : "";
 }
 
-function manufacturerFromProduct() {
-  const hit = productKeywordMatch(window.FORM_MANUFACTURER_KEYWORDS);
-  return hit ? hit.manufacturer : dealProductWords().split(" ")[0] || "";
+function manufacturerFromProduct(name = dealProductWords()) {
+  const hit = productKeywordMatch(window.FORM_MANUFACTURER_KEYWORDS, name);
+  return hit ? hit.manufacturer : String(name || "").trim().split(/\s+/)[0] || "";
+}
+
+// --- stairlift units (the install form's "units" field) ---
+// One entry per stairlift installed. The deal's stairlift line items win
+// (quantity 2 = two entries); the stairlift_model dropdown is only used when
+// the deal has none, since it can name just one product.
+
+function isStairliftLine(li) {
+  return ((window.FORM_REMOTES || {}).stairliftSku || []).some((re) => re.test(li.sku || ""));
+}
+
+function emptyUnit() {
+  return { product: "", manufacturer: "", serial_numbers: "", stairlift_type: "" };
+}
+
+function unitFromName(name) {
+  const product = productWords(name);
+  return { product, manufacturer: manufacturerFromProduct(product), serial_numbers: "", stairlift_type: stairliftTypeFromProduct(product) };
+}
+
+function unitsPrefill() {
+  const names = [];
+  (state.lineItems || []).filter(isStairliftLine).forEach((li) => {
+    const n = Math.max(1, Math.round(Number(li.quantity) || 1));
+    for (let i = 0; i < n; i++) names.push(String(li.name || li.sku || "").trim());
+  });
+  const units = (names.length ? names : [dealProductWords()]).map(unitFromName);
+  // The deal's serial numbers (one per line in HubSpot) go one per unit when
+  // the counts match; otherwise all of them stay on the first unit.
+  const serials = String(state.record?.properties?.serial_numbers || "").split(/\s*[\n,;]+\s*/).map((s) => s.trim()).filter(Boolean);
+  if (serials.length && serials.length === units.length) serials.forEach((s, i) => (units[i].serial_numbers = s));
+  else if (serials.length) units[0].serial_numbers = serials.join(", ");
+  return units;
+}
+
+// The units as the form holds them, always at least one, each with every key.
+function normalizeUnits(value) {
+  const list = Array.isArray(value) ? value.filter((u) => u && typeof u === "object") : [];
+  const units = list.map((u) => {
+    const unit = emptyUnit();
+    Object.keys(unit).forEach((k) => (unit[k] = u[k] == null ? "" : String(u[k])));
+    return unit;
+  });
+  return units.length ? units : [emptyUnit()];
+}
+
+function unitsField() {
+  return allFields().find((f) => f.type === "units") || null;
+}
+
+// The open form's stairlifts, or null when it has no units field (service).
+function formUnits() {
+  const f = unitsField();
+  return f ? normalizeUnits(state.values[f.key]) : null;
+}
+
+function setUnitValue(key, index, prop, value) {
+  const units = normalizeUnits(state.values[key]);
+  if (!units[index] || !(prop in units[index])) return;
+  units[index][prop] = value;
+  setFieldValue(key, units);
+}
+
+function addUnit(key) {
+  const units = normalizeUnits(state.values[key]);
+  // A new unit starts as a copy of the last one minus its serial number,
+  // since a second stairlift on a deal is usually the same model.
+  const last = units[units.length - 1];
+  setFieldValue(key, [...units, { ...last, serial_numbers: "" }]);
+  render();
+  document.getElementById(`field-${key}-${units.length}-product`)?.focus();
+}
+
+function removeUnit(key, index) {
+  const units = normalizeUnits(state.values[key]);
+  if (units.length <= 1) return;
+  units.splice(index, 1);
+  setFieldValue(key, units);
+  render();
+}
+
+// One line per unit: "Bruno Elan SRE 3050, Bruno, Straight, serial 123".
+function unitsText(units) {
+  return units.map((u, i) => {
+    const line = [u.product, u.manufacturer, u.stairlift_type, u.serial_numbers && `serial ${u.serial_numbers}`].map((s) => (s || "").trim()).filter(Boolean).join(", ");
+    return units.length > 1 ? `${i + 1}. ${line}` : line;
+  }).join("\n");
+}
+
+// The values pdf.js reads: the units list as `units`, plus product,
+// manufacturer, serial_numbers and stairlift_type joined across units, for
+// any place that shows one value.
+function pdfValues() {
+  const units = formUnits();
+  if (!units) return state.values;
+  const join = (k) => [...new Set(units.map((u) => u[k].trim()).filter(Boolean))].join(", ");
+  return {
+    ...state.values,
+    units,
+    product: unitsSummary(units),
+    manufacturer: join("manufacturer"),
+    serial_numbers: units.map((u) => u.serial_numbers.trim()).filter(Boolean).join(", "),
+    stairlift_type: join("stairlift_type"),
+  };
+}
+
+// Products for one-line summaries (banner, payload): "A" or "A, B (x2)".
+function unitsSummary(units) {
+  const counts = new Map();
+  units.map((u) => u.product.trim()).filter(Boolean).forEach((p) => counts.set(p, (counts.get(p) || 0) + 1));
+  return [...counts].map(([p, n]) => (n > 1 ? `${p} (x${n})` : p)).join(", ");
 }
 
 // Every stairlift (Bruno and Access BDD) comes with FORM_REMOTES_INCLUDED
@@ -550,7 +677,7 @@ function remotesFromLineItems() {
   const lines = state.lineItems || [];
   const qty = (li) => Number(li.quantity) || 0;
   const stairlifts = lines
-    .filter((li) => (cfg.stairliftSku || []).some((re) => re.test(li.sku || "")))
+    .filter(isStairliftLine)
     .reduce((sum, li) => sum + qty(li), 0) || 1;
   const addOns = lines
     .filter((li) => cfg.remote && cfg.remote.test(li.name || "") && !(cfg.notRemote && cfg.notRemote.test(li.name || "")))
@@ -569,7 +696,9 @@ function resolvePrefillPart(path) {
   if (path === "$stairliftType") return stairliftTypeFromProduct();
   if (path === "$remotes") return remotesFromLineItems();
   if (path.startsWith("$warrantyTerm:")) {
-    const terms = window.FORM_WARRANTY.termsByManufacturer[manufacturerFromProduct()] || {};
+    // With several stairlifts, the first one's manufacturer.
+    const maker = unitsField() ? unitsPrefill()[0].manufacturer : manufacturerFromProduct();
+    const terms = window.FORM_WARRANTY.termsByManufacturer[maker] || {};
     return terms[path.slice("$warrantyTerm:".length)] || "";
   }
   const [source, ...rest] = path.split(".");
@@ -585,6 +714,8 @@ function resolvePrefillPart(path) {
 function prefillValue(field) {
   if (field.type === "checklist") return [];
   if (field.type === "photos") return "";
+  if (field.type === "units") return field.prefill === "$units" ? unitsPrefill() : [emptyUnit()];
+  if (field.type === "payment") return emptyPayment();
   if (!field.prefill) return "";
   const parts = Array.isArray(field.prefill) ? field.prefill : [field.prefill];
   const value = parts.map(resolvePrefillPart).filter(Boolean).join(" ");
@@ -620,7 +751,13 @@ function saveDraft() {
   try {
     localStorage.setItem(key, JSON.stringify({
       values: state.values,
+      // What the prefill was at save time, so a restore can tell a value the
+      // tech left alone (refreshed from the current prefill) from one they
+      // typed (kept).
+      prefill: prefillValues(),
       notes: state.notes,
+      // picked CompanyCam photos, ids and thumbnails only
+      photos: Object.fromEntries(photosFieldKeys().map((k) => [k, (state.photos[k] || []).map((p) => ({ id: p.id, thumb: p.thumb || "" }))])),
       voices: Object.fromEntries(NOTE_KIND_KEYS.map((k) => [k, { transcript: state.voices[k].transcript, summary: state.voices[k].summary }])),
       savedAt: Date.now(),
     }));
@@ -639,15 +776,22 @@ function restoreDraft() {
     // A blank in the draft doesn't wipe out a prefill: the draft may predate
     // that prefill (or the HubSpot value was added since), and a field the
     // tech cleared on purpose is rare enough to just clear again.
+    // A value still equal to the prefill it was saved with was never edited,
+    // so the current prefill wins (e.g. "Remotes provided" after the deal's
+    // line items or the counting rule changed). Drafts saved before
+    // 2026-12-16 have no `prefill` and keep every value.
     const isBlank = (v) => v == null || v === "";
+    const savedPrefill = draft.prefill && typeof draft.prefill === "object" ? draft.prefill : null;
     Object.keys(state.values).forEach((k) => {
       if (!(k in draftValues)) return;
       if (isBlank(draftValues[k]) && !isBlank(state.values[k])) return;
+      if (savedPrefill && k in savedPrefill && JSON.stringify(savedPrefill[k]) === JSON.stringify(draftValues[k])) return;
       state.values[k] = draftValues[k];
     });
     // Drafts saved before the product prefill dropped underscores still
     // hold the raw dropdown value.
     if (typeof state.values.product === "string") state.values.product = productWords(state.values.product);
+    migrateDraftUnits(draftValues, savedPrefill);
     // Drafts from before the notes were split had one notes string and one
     // voice note; those went on the customer's copy, so they become "For
     // customer". A short-lived "customer" (Customer comments) note is folded
@@ -666,6 +810,17 @@ function restoreDraft() {
         // The recording itself isn't kept (too big for storage), only its text.
         state.voices[k] = { ...emptyVoice(), status: "done", transcript: v.transcript || "", summary: v.summary || "" };
       }
+    });
+    // Picked CompanyCam photos (drafts from before 2026-12-16 have none);
+    // openRecord() fetches their images again.
+    const draftPhotos = draft.photos && typeof draft.photos === "object" ? draft.photos : {};
+    photosFieldKeys().forEach((k) => {
+      const field = photoField(k);
+      const list = Array.isArray(draftPhotos[k]) ? draftPhotos[k] : [];
+      state.photos[k] = list
+        .filter((p) => p && /^[0-9]+$/.test(String(p.id)))
+        .slice(0, field?.max || 4)
+        .map((p) => ({ id: String(p.id), thumb: typeof p.thumb === "string" ? p.thumb : "", dataUrl: null, status: "loading", error: null }));
     });
     state.signerName = state.values.customer_name || state.signerName;
   } catch {
@@ -700,6 +855,27 @@ function migrateDraftValues(old) {
   return { values, extraNotes };
 }
 
+// Install drafts saved before 2026-12-16 hold one product in product /
+// manufacturer / serial_numbers / stairlift_type instead of the "units"
+// list. Those become the first unit, unless the tech never changed them
+// (equal to the prefill they were saved with) or the deal's line items now
+// list more than one stairlift, where the fresh list is the better start.
+function migrateDraftUnits(draftValues, savedPrefill) {
+  const field = unitsField();
+  if (!field || field.key in draftValues) return;
+  const props = Object.keys(emptyUnit());
+  if (!props.some((k) => typeof draftValues[k] === "string" && draftValues[k].trim())) return;
+  if (savedPrefill && props.every((k) => (savedPrefill[k] ?? "") === (draftValues[k] ?? ""))) return;
+  const current = normalizeUnits(state.values[field.key]);
+  if (current.length > 1) return;
+  const unit = { ...current[0] };
+  props.forEach((k) => {
+    const v = draftValues[k];
+    if (typeof v === "string" && v.trim()) unit[k] = k === "product" ? productWords(v) : v;
+  });
+  state.values[field.key] = [unit];
+}
+
 function clearDraft() {
   const key = draftKey();
   if (key) {
@@ -723,8 +899,8 @@ function anyVoice(test) {
 }
 
 window.addEventListener("beforeunload", (e) => {
-  // Recordings and photos live only in memory; typed text is in the draft.
-  if (anyVoice((v) => v.status === "recording") || (isDirty() && (anyVoice((v) => v.blob) || hasPhotos()))) {
+  // Recordings live only in memory; typed text and picked photos are in the draft.
+  if (anyVoice((v) => v.status === "recording") || (isDirty() && anyVoice((v) => v.blob))) {
     e.preventDefault();
     e.returnValue = "";
   }
@@ -771,7 +947,26 @@ function fieldError(field, value) {
     return null;
   }
   if (field.type === "photos") {
-    if (field.required && !(state.photos[field.key] || []).length) return "Add at least one photo.";
+    const picked = state.photos[field.key] || [];
+    if (field.required && !picked.length) return "Pick at least one photo.";
+    if (picked.some((p) => p.status === "error")) return "A picked photo couldn't be loaded. Tap Retry on it, or unpick it.";
+    return null;
+  }
+  if (field.type === "payment") {
+    const pay = normalizePayment(value);
+    if (!pay.method) return field.required ? "Choose how the customer is paying." : null;
+    if (paymentMethod(pay.method).online) {
+      if (state.payLink.busy) return "Wait for the payment link.";
+      if (!pay.link) return "There's no payment link yet. Tap Try again, or choose another payment type.";
+    }
+    if (pay.method === "check" && !isFinite(parseMoney(pay.check_amount))) return "Enter the check amount.";
+    return null;
+  }
+  if (field.type === "units") {
+    const units = normalizeUnits(value);
+    if (field.required && units.some((u) => Object.values(u).some((x) => !x.trim()))) {
+      return units.length > 1 ? "Fill in the product, manufacturer, serial number and type for every stairlift." : "Fill in the product, manufacturer, serial number and type.";
+    }
     return null;
   }
   const v = (value || "").trim();
@@ -781,9 +976,27 @@ function fieldError(field, value) {
 }
 
 // --- photos ---
-// Shrunk on the device before they're kept: the PDF needs about 1600px at
-// most, and a phone photo straight off the camera can be 5 to 10 MB.
+// Picked from the deal's CompanyCam project (the HubSpot deal property
+// "Eval Photos Link", eval_photos_link), not uploaded here: the techs upload
+// to CompanyCam first, then tick the ones the PDF should show. The lookup
+// workflow lists the project's photos (fetch=photos) and hands back one
+// photo's full-size image as a data URL (fetch=photo); both take the deal id,
+// and the workflow reads the project and the CompanyCam account (by the
+// deal's pipeline) from the deal itself. Each picked photo is shrunk on the
+// device before it's kept: the PDF needs about 1600px at most.
 const PHOTO_MAX_EDGE = 1600;
+
+// The CompanyCam project from the deal's eval_photos_link, or null. Only a
+// companycam.com link counts, so the page never links somewhere else.
+function companyCamProject() {
+  const link = String(state.record?.properties?.eval_photos_link || "").trim();
+  const m = link.match(/^https:\/\/(?:app\.)?companycam\.com\/projects\/(\d+)/i);
+  return m ? { id: m[1], url: link } : null;
+}
+
+function emptyCompanyCam() {
+  return { status: "idle", photos: [], error: null }; // idle | loading | done | error
+}
 
 function hasPhotos() {
   return Object.values(state.photos).some((list) => list.length);
@@ -793,13 +1006,20 @@ function photoField(key) {
   return allFields().find((f) => f.key === key && f.type === "photos");
 }
 
-function shrinkPhoto(file) {
+function photosFieldKeys() {
+  return allFields().filter((f) => f.type === "photos").map((f) => f.key);
+}
+
+// The picked photos that are ready for the PDF.
+function readyPhotos(key) {
+  return (state.photos[key] || []).filter((p) => p.status === "done" && p.dataUrl);
+}
+
+function shrinkPhoto(src) {
   return new Promise((resolve, reject) => {
-    const url = URL.createObjectURL(file);
     const img = new Image();
     img.onload = () => {
       if (!img.naturalWidth || !img.naturalHeight) {
-        URL.revokeObjectURL(url);
         reject(new Error("empty image"));
         return;
       }
@@ -808,64 +1028,292 @@ function shrinkPhoto(file) {
       canvas.width = Math.round(img.naturalWidth * scale);
       canvas.height = Math.round(img.naturalHeight * scale);
       canvas.getContext("2d").drawImage(img, 0, 0, canvas.width, canvas.height);
-      URL.revokeObjectURL(url);
       const dataUrl = canvas.toDataURL("image/jpeg", 0.82);
       if (!/^data:image\/jpeg;base64,./.test(dataUrl)) reject(new Error("could not encode image"));
       else resolve(dataUrl);
     };
-    img.onerror = () => {
-      URL.revokeObjectURL(url);
-      reject(new Error("unreadable image"));
-    };
-    img.src = url;
+    img.onerror = () => reject(new Error("unreadable image"));
+    img.src = src;
   });
 }
 
-// Bumped whenever the open record changes, so a batch still shrinking from
-// the previous record is dropped instead of landing on the new one.
+// Bumped whenever the open record changes, so a list or a photo still
+// loading for the previous record is dropped instead of landing on the new one.
 let photoEpoch = 0;
 
-// Each photo is added to the CURRENT list as soon as it's ready, so two
-// batches picked back to back both land, and the cap holds across them.
-async function addPhotos(key, files) {
-  const field = photoField(key);
-  if (!field) return;
+async function loadCompanyCamPhotos() {
+  const project = companyCamProject();
+  if (!project || !photosFieldKeys().length) return;
   const epoch = photoEpoch;
-  const max = field.max || 4;
-  let skipped = 0;
-  for (const file of files) {
-    if ((state.photos[key] || []).length >= max) {
-      skipped++;
-      continue;
-    }
-    let dataUrl;
-    try {
-      dataUrl = await shrinkPhoto(file);
-    } catch {
-      skipped++;
-      continue;
-    }
+  state.companyCam = { ...state.companyCam, status: "loading", error: null };
+  render();
+  try {
+    const data = await api("lookup", { query: { fetch: "photos", id: state.record.id } });
     if (epoch !== photoEpoch) return;
-    const list = state.photos[key] || [];
-    if (list.length >= max) {
-      skipped++;
-      continue;
-    }
-    state.photos[key] = [...list, { dataUrl }];
-    if (state.errors[key]) delete state.errors[key];
-    render();
+    if (data.error) throw apiError("unavailable", data.error);
+    const photos = (Array.isArray(data.photos) ? data.photos : []).filter((p) => p && p.id && p.thumb);
+    state.companyCam = { status: "done", photos, error: null };
+    // Picked photos keep a fresh thumbnail link.
+    const byId = new Map(photos.map((p) => [String(p.id), p]));
+    photosFieldKeys().forEach((key) => {
+      state.photos[key] = (state.photos[key] || []).map((p) => (byId.has(p.id) ? { ...p, thumb: byId.get(p.id).thumb } : p));
+    });
+  } catch (e) {
+    if (epoch !== photoEpoch) return;
+    let message = "";
+    handleApiError(e, (m) => (message = m));
+    state.companyCam = { ...state.companyCam, status: "error", error: message };
   }
-  if (epoch !== photoEpoch) return;
-  state.photoNotice = skipped ? `${skipped === 1 ? "1 photo was" : `${skipped} photos were`} not added (${max} at most, images only).` : null;
   render();
 }
 
-function removePhoto(key, index) {
-  const list = [...(state.photos[key] || [])];
-  list.splice(index, 1);
-  state.photos[key] = list;
-  state.photoNotice = null;
+// Downloads run in the background: a picked photo shows as picked at once,
+// and only "Review and sign" waits for any still downloading (goToReview()).
+// key:id -> promise of the download in flight.
+const photoLoads = new Map();
+
+function fetchPhotoData(key, id) {
+  const loadKey = `${key}:${id}`;
+  if (photoLoads.has(loadKey)) return photoLoads.get(loadKey);
+  const promise = downloadPhoto(key, id).finally(() => photoLoads.delete(loadKey));
+  photoLoads.set(loadKey, promise);
+  return promise;
+}
+
+async function downloadPhoto(key, id) {
+  const project = companyCamProject();
+  const epoch = photoEpoch;
+  const update = (patch) => {
+    if (epoch !== photoEpoch) return false;
+    state.photos[key] = (state.photos[key] || []).map((p) => (p.id === id ? { ...p, ...patch } : p));
+    return true;
+  };
+  if (!project) {
+    update({ status: "error", error: "This deal has no CompanyCam project." });
+    render();
+    return;
+  }
+  if (!update({ status: "loading", error: null })) return;
   render();
+  try {
+    const data = await api("lookup", { query: { fetch: "photo", id: state.record.id, photo: id } });
+    if (!data.dataUrl || !/^data:image\//.test(data.dataUrl)) throw apiError("unavailable", data.error || "Could not load that photo from CompanyCam.");
+    const dataUrl = await shrinkPhoto(data.dataUrl).catch(() => {
+      throw apiError("unavailable", "That photo couldn't be read.");
+    });
+    if (!update({ status: "done", dataUrl, error: null })) return;
+  } catch (e) {
+    let message = "";
+    handleApiError(e, (m) => (message = m));
+    if (!update({ status: "error", error: message })) return;
+  }
+  invalidatePdf();
+  render();
+}
+
+// Picks or unpicks a CompanyCam photo. The PDF shows them in the order
+// they were picked.
+function togglePhoto(key, id) {
+  const field = photoField(key);
+  if (!field) return;
+  const max = field.max || 4;
+  const list = state.photos[key] || [];
+  if (list.some((p) => p.id === id)) {
+    state.photos[key] = list.filter((p) => p.id !== id);
+    state.photoNotice = null;
+    invalidatePdf();
+    saveDraftSoon();
+    render();
+    return;
+  }
+  if (list.length >= max) {
+    state.photoNotice = `${max} photos at most. Unpick one to pick another.`;
+    render();
+    return;
+  }
+  const photo = state.companyCam.photos.find((p) => String(p.id) === id);
+  state.photos[key] = [...list, { id, thumb: photo?.thumb || "", dataUrl: null, status: "loading", error: null }];
+  state.photoNotice = null;
+  if (state.errors[key]) delete state.errors[key];
+  saveDraftSoon();
+  fetchPhotoData(key, id);
+}
+
+// --- payment (install form) ---
+// The "payment" field's value is { method, check_amount, check_number, link }.
+// Picking card or ACH asks n8n (camo-forms/payment-link) for a one-time
+// HubSpot payment link for the deal's Amount Outstanding; one link takes
+// both, the customer picks at checkout. The link the form holds ({ id, url,
+// amount, paid }) is kept in the draft and sent back with each call, so n8n
+// reuses it while the amount is unchanged and replaces it when it changed.
+// Switching to check or "coming later" deletes an unpaid link. A paid link
+// is never touched. The check itself is recorded on submit.
+const PAYMENT_METHODS = [
+  { value: "card", label: "Credit card", online: true },
+  { value: "ach", label: "ACH (bank transfer)", online: true },
+  { value: "check", label: "Check" },
+  { value: "later", label: "Payment coming later" },
+];
+const paymentMethod = (value) => PAYMENT_METHODS.find((m) => m.value === value) || null;
+
+function emptyPayment() {
+  return { method: "", check_amount: "", check_number: "", link: null };
+}
+
+function normalizePayment(value) {
+  const v = value && typeof value === "object" ? value : {};
+  const link = v.link && typeof v.link === "object" && /^[0-9]+$/.test(String(v.link.id || "")) && v.link.url
+    ? { id: String(v.link.id), url: String(v.link.url), amount: Number(v.link.amount) || 0, paid: !!v.link.paid }
+    : null;
+  return {
+    method: paymentMethod(v.method) ? v.method : "",
+    check_amount: typeof v.check_amount === "string" ? v.check_amount : "",
+    check_number: typeof v.check_number === "string" ? v.check_number : "",
+    link,
+  };
+}
+
+function paymentField() {
+  return allFields().find((f) => f.type === "payment") || null;
+}
+
+function emptyPayLink() {
+  // busy: "status" | "create" | null (n8n also takes "cancel"; the form no
+  // longer sends it, submit deletes an unused link instead)
+  return { busy: null, error: null, outstanding: null, message: null };
+}
+
+function formatMoney(n) {
+  return Number(n).toLocaleString("en-US", { style: "currency", currency: "USD" });
+}
+
+// "1,234.50" or "$1234.5" -> 1234.5; NaN when it isn't a positive amount.
+function parseMoney(text) {
+  const n = Number(String(text || "").replace(/[$,\s]/g, ""));
+  return isFinite(n) && n > 0 ? Math.round(n * 100) / 100 : NaN;
+}
+
+let payLinkSeq = 0;
+
+// quiet: the background paid check (see payLinkPoll). No spinner, no error
+// shown, and the form re-renders only if the link changed.
+async function paymentLinkRequest(action, { quiet = false } = {}) {
+  const field = paymentField();
+  if (!field || !state.record || state.record.type !== "deal") return;
+  const seq = ++payLinkSeq;
+  const recordKey = draftKey();
+  const pay = normalizePayment(state.values[field.key]);
+  if (!quiet) {
+    state.payLink = { ...state.payLink, busy: action, error: null, message: null };
+    render();
+  }
+  const body = new FormData();
+  body.append("action", action);
+  body.append("record_id", state.record.id);
+  body.append("link_id", pay.link ? pay.link.id : "");
+  body.append("link_amount", pay.link ? String(pay.link.amount) : "");
+  try {
+    const r = await api("payment-link", { method: "POST", body });
+    // The tech moved on (another record, or a newer click): drop this answer.
+    if (seq !== payLinkSeq || draftKey() !== recordKey) return;
+    const current = normalizePayment(state.values[field.key]);
+    const outstanding = r.outstanding == null || !isFinite(Number(r.outstanding)) ? null : Number(r.outstanding);
+    let link = current.link;
+    if (r.status === "ready" && r.link) link = { id: String(r.link.id), url: r.link.url, amount: Number(r.link.amount) || 0, paid: false };
+    else if (r.status === "paid" && r.link) link = { id: String(r.link.id), url: r.link.url, amount: Number(r.link.amount) || current.link?.amount || 0, paid: true };
+    else if (["none", "cancelled", "no_balance", "too_small"].includes(r.status) || (r.status === "error" && action === "create")) link = null;
+    if (quiet) {
+      if (r.status === "error") return;
+      const changed = JSON.stringify(link) !== JSON.stringify(current.link);
+      if (changed) setFieldValue(field.key, { ...current, link });
+      if (outstanding != null) state.payLink.outstanding = outstanding;
+      if (changed) render();
+      return;
+    }
+    setFieldValue(field.key, { ...current, link });
+    state.payLink = {
+      busy: null,
+      error: r.status === "error" ? r.message || "Could not make the payment link." : null,
+      message: ["no_balance", "too_small"].includes(r.status) ? r.message || null : null,
+      outstanding,
+    };
+  } catch (e) {
+    if (quiet || seq !== payLinkSeq) return;
+    state.payLink = { ...state.payLink, busy: null };
+    handleApiError(e, (m) => (state.payLink.error = m));
+  }
+  render();
+}
+
+// While an unpaid card/ACH link is on screen, ask HubSpot every few seconds
+// whether it has been paid, so the card turns green on its own. Only on the
+// fill and review steps, with the tab visible and online, and never while
+// another payment-link call is running (a tech's click bumps payLinkSeq, so
+// it wins over a poll in flight).
+const PAY_POLL_MS = 5000;
+let payPollInFlight = false;
+setInterval(async () => {
+  if (payPollInFlight || document.hidden || !navigator.onLine) return;
+  if (state.step !== "fill" && state.step !== "review") return;
+  const field = paymentField();
+  if (!field || state.payLink.busy) return;
+  const pay = normalizePayment(state.values[field.key]);
+  if (!paymentMethod(pay.method)?.online || !pay.link || pay.link.paid) return;
+  payPollInFlight = true;
+  try {
+    await paymentLinkRequest("status", { quiet: true });
+  } finally {
+    payPollInFlight = false;
+  }
+}, PAY_POLL_MS);
+
+function setPaymentMethod(key, method) {
+  const current = normalizePayment(state.values[key]);
+  if (current.method === method) return;
+  setFieldValue(key, { ...current, method });
+  // The link stays in the value whatever the method (card and ACH share it),
+  // so switching to check or "later" and back brings back the same link and
+  // URL. If the final choice isn't card or ACH, submit deletes the unpaid
+  // link (n8n camo forms submit, hs_delete_link). Until then it still works.
+  if (paymentMethod(method)?.online && !current.link) paymentLinkRequest("create");
+  else render();
+}
+
+function setPaymentCheck(key, prop, value) {
+  if (prop !== "check_amount" && prop !== "check_number") return;
+  setFieldValue(key, { ...normalizePayment(state.values[key]), [prop]: value });
+}
+
+// For the HubSpot note and the done screen.
+// The payment page with the customer's email filled in. HubSpot's checkout
+// reads ?email= only on the link's own URL (/payments/<slug>), when it starts
+// a checkout session; the /payments/purchase/<session> page it redirects to
+// ignores it. The customer can still change the email there (no lockEmail).
+function paymentPageUrl(url) {
+  const email = String(state.values.customer_email || state.contact?.email || state.customerEmail || "").trim();
+  if (!url || !isValidEmail(email)) return url;
+  try {
+    const u = new URL(url);
+    if (!/^\/payments\/[^/]+$/.test(u.pathname)) return url;
+    u.searchParams.set("email", email);
+    return u.toString();
+  } catch (e) {
+    return url;
+  }
+}
+
+function paymentSummary(pay) {
+  const m = paymentMethod(pay.method);
+  if (!m) return "";
+  if (m.online) {
+    if (!pay.link) return `${m.label}, no payment link`;
+    return `${m.label}, payment link for ${formatMoney(pay.link.amount)}${pay.link.paid ? " (paid)" : " (not paid yet)"}`;
+  }
+  if (pay.method === "check") {
+    const amount = parseMoney(pay.check_amount);
+    return `Check${pay.check_number.trim() ? ` #${pay.check_number.trim()}` : ""}${isFinite(amount) ? ` for ${formatMoney(amount)}` : ""}, in hand`;
+  }
+  return m.label;
 }
 
 function validateForm() {
@@ -878,8 +1326,22 @@ function validateForm() {
   return Object.keys(errors).length === 0;
 }
 
-function goToReview() {
+async function goToReview() {
   if (recordingKind) stopRecording();
+  if (state.preparingPhotos) return;
+  // Photos still downloading in the background: wait for them here, so the
+  // tech only ever waits if they reach review before the downloads finish.
+  if (photoLoads.size) {
+    const epoch = photoEpoch;
+    state.preparingPhotos = true;
+    render();
+    await Promise.allSettled([...photoLoads.values()]);
+    state.preparingPhotos = false;
+    if (epoch !== photoEpoch || state.step !== "fill") {
+      render();
+      return;
+    }
+  }
   if (!validateForm()) {
     render();
     const first = document.querySelector(".field--error");
@@ -1289,6 +1751,25 @@ function noteSections() {
   return NOTE_KINDS.map((kind) => ({ kind, text: state.notes[kind.key].trim(), voice: state.voices[kind.key] }));
 }
 
+function paymentPayload() {
+  const field = paymentField();
+  if (!field) return null;
+  const pay = normalizePayment(state.values[field.key]);
+  const amount = parseMoney(pay.check_amount);
+  return {
+    method: pay.method,
+    method_label: paymentMethod(pay.method)?.label || "",
+    summary: paymentSummary(pay),
+    check_amount: pay.method === "check" && isFinite(amount) ? amount : null,
+    check_number: pay.method === "check" ? pay.check_number.trim() : "",
+    link_id: pay.link ? pay.link.id : null,
+    link_url: pay.link ? pay.link.url : null,
+    link_amount: pay.link ? pay.link.amount : null,
+    link_paid: pay.link ? pay.link.paid : null,
+    outstanding: state.payLink.outstanding,
+  };
+}
+
 function buildPayload(signedAt) {
   const form = currentForm();
   return {
@@ -1303,8 +1784,14 @@ function buildPayload(signedAt) {
       label: f.label,
       type: f.type,
       // photos travel inside the PDF; the payload only says how many
-      value: f.type === "photos" ? (state.photos[f.key] || []).length : state.values[f.key],
+      value: f.type === "photos" ? readyPhotos(f.key).length : f.type === "units" ? normalizeUnits(state.values[f.key]) : state.values[f.key],
+      // units: the same as readable lines, for the HubSpot note
+      ...(f.type === "units" ? { text: unitsText(normalizeUnits(state.values[f.key])) } : {}),
+      // payment: the same as one readable line
+      ...(f.type === "payment" ? { text: paymentSummary(normalizePayment(state.values[f.key])) } : {}),
     })),
+    // The install form's payment, for n8n to record (null on the service form).
+    payment: paymentPayload(),
     // One entry per note kind, in NOTE_KINDS order. Each recording is sent
     // as its own file part, named by audio_field.
     notes_sections: noteSections().map(({ kind, text, voice }) => ({
@@ -1397,7 +1884,10 @@ function startAnother() {
   state.formType = null;
   state.photos = {};
   state.photoNotice = null;
+  state.companyCam = emptyCompanyCam();
   photoEpoch++;
+  state.payLink = emptyPayLink();
+  payLinkSeq++;
   state.result = null;
   state.searchQuery = "";
   state.searchResults = [];
@@ -1448,9 +1938,9 @@ async function buildPdf(signedAt) {
   return window.CamoPdf.build({
     kind: state.formType,
     form,
-    values: state.values,
+    values: pdfValues(),
     notes: noteSections().filter((n) => n.kind.customerFacing && n.text).map((n) => ({ label: n.kind.label, text: n.text })),
-    photos: photoKey ? state.photos[photoKey] || [] : [],
+    photos: photoKey ? readyPhotos(photoKey).map((p) => ({ dataUrl: p.dataUrl })) : [],
     signature: {
       pngDataUrl: preview ? null : state.signatureDataUrl,
       name: preview ? "" : state.signerName.trim(),
@@ -1705,7 +2195,8 @@ function recordBannerHtml() {
   const nameText = escapeHtml(recordDisplayName());
   const recordUrl = hubspotRecordUrl(state.record.type, state.record.id);
   const nameHtml = recordUrl ? `<a href="${escapeHtml(recordUrl)}" target="_blank" rel="noopener noreferrer">${nameText}</a>` : nameText;
-  const parts = [dealProductWords() || productWords(state.values.product)];
+  const units = formUnits();
+  const parts = [(units && unitsSummary(units)) || dealProductWords() || productWords(state.values.product)];
   if (state.contact) parts.push([state.contact.firstname, state.contact.lastname].filter(Boolean).join(" "));
   const subline = parts.filter(Boolean).join(" · ");
   return `
@@ -1719,6 +2210,70 @@ function recordBannerHtml() {
   `;
 }
 
+// CompanyCam photo picker. Photos can't be uploaded here: the tech uploads
+// them to the deal's CompanyCam project, then picks up to `max` of them.
+function photosFieldHtml(field, label, error) {
+  const key = escapeHtml(field.key);
+  const max = field.max || 4;
+  const picked = state.photos[field.key] || [];
+  const project = companyCamProject();
+  const cc = state.companyCam;
+  const pickedIndex = (id) => picked.findIndex((p) => p.id === id);
+
+  const tile = (photo, pickedPhoto) => {
+    const id = String(photo.id);
+    const n = pickedIndex(id);
+    const isPicked = n !== -1;
+    const status = pickedPhoto?.status;
+    const thumb = photo.thumb || pickedPhoto?.thumb || "";
+    const when = photo.captured_at ? new Date(photo.captured_at).toLocaleDateString("en-US", { month: "short", day: "numeric" }) : "";
+    return `
+      <div class="cc-photo ${isPicked ? "cc-photo--picked" : ""} ${status === "error" ? "cc-photo--error" : ""}">
+        <button type="button" class="cc-photo__pick" data-action="toggle-photo" data-key="${key}" data-id="${escapeHtml(id)}" aria-pressed="${isPicked}" aria-label="${isPicked ? `Unpick photo ${n + 1}` : `Pick photo${when ? ` from ${escapeHtml(when)}` : ""}`}">
+          ${thumb ? `<img src="${escapeHtml(thumb)}" alt="" loading="lazy" referrerpolicy="no-referrer" />` : `<span class="cc-photo__none">No preview</span>`}
+          ${isPicked ? `<span class="cc-photo__badge" aria-hidden="true">${n + 1}</span>` : ""}
+        </button>
+        ${status === "error" ? `
+          <p class="cc-photo__error">${escapeHtml(pickedPhoto.error || "Couldn't load.")}</p>
+          <button type="button" class="btn btn--muted cc-photo__retry" data-action="retry-photo" data-key="${key}" data-id="${escapeHtml(id)}">Retry</button>` : ""}
+      </div>`;
+  };
+
+  // Picked photos no longer in the list (removed from CompanyCam, or the
+  // list hasn't loaded) still show first, so they can be unpicked.
+  const listIds = new Set(cc.photos.map((p) => String(p.id)));
+  const orphans = picked.filter((p) => !listIds.has(p.id));
+  const tiles = [
+    ...orphans.map((p) => tile({ id: p.id, thumb: p.thumb }, p)),
+    ...cc.photos.map((p) => tile(p, picked.find((x) => x.id === String(p.id)))),
+  ].join("");
+
+  let listNote = "";
+  if (!project) listNote = `<p class="muted-text">This deal has no CompanyCam project link ("Eval Photos Link" in HubSpot), so there are no photos to pick.</p>`;
+  else if (cc.status === "loading" && !cc.photos.length) listNote = `<p class="muted-text cc-photos__loading"><span class="spinner" aria-hidden="true"></span> Loading photos from CompanyCam…</p>`;
+  else if (cc.status === "error") listNote = `<p class="form-error">${escapeHtml(cc.error || "Could not load the CompanyCam photos.")}</p>`;
+  else if (cc.status === "done" && !cc.photos.length) listNote = `<p class="muted-text">No photos in this CompanyCam project yet. Upload them in CompanyCam, then tap Refresh photos.</p>`;
+
+  return `
+    <div class="field field--full ${error ? "field--error" : ""}">
+      <span class="field__label">${label}</span>
+      <div class="cc-notice">
+        <p><strong>Photos can't be uploaded here.</strong> Upload them to the CompanyCam project first, then pick up to ${max} below for the PDF.</p>
+        ${project ? `
+          <div class="cc-notice__actions">
+            <a class="btn btn--muted" href="${escapeHtml(project.url)}" target="_blank" rel="noopener noreferrer">Open the CompanyCam project</a>
+            <button type="button" class="btn btn--muted" data-action="refresh-cc-photos" ${cc.status === "loading" ? "disabled" : ""}>${cc.status === "loading" ? "Refreshing…" : "Refresh photos"}</button>
+          </div>` : ""}
+      </div>
+      ${listNote}
+      ${tiles ? `<div class="photo-grid cc-photos">${tiles}</div>` : ""}
+      ${project || picked.length ? `<p class="muted-text">${picked.length} of ${max} picked. Don't see a photo? Upload it in CompanyCam, then tap Refresh photos.</p>` : ""}
+      ${state.photoNotice ? `<p class="form-error">${escapeHtml(state.photoNotice)}</p>` : ""}
+      ${error ? `<p class="field__error">${escapeHtml(error)}</p>` : ""}
+    </div>
+  `;
+}
+
 function fieldHtml(field) {
   const id = `field-${field.key}`;
   const value = state.values[field.key];
@@ -1726,29 +2281,9 @@ function fieldHtml(field) {
   const label = `${escapeHtml(field.label)}${field.required ? ' <span class="field__req" aria-hidden="true">*</span>' : ""}`;
   let control;
 
-  if (field.type === "photos") {
-    const photos = state.photos[field.key] || [];
-    const max = field.max || 4;
-    const inputId = `${id}-input`;
-    return `
-      <div class="field field--full ${error ? "field--error" : ""}">
-        <span class="field__label">${label}</span>
-        <div class="photo-grid">
-          ${photos.map((p, i) => `
-            <div class="photo-grid__item">
-              <img src="${p.dataUrl}" alt="Photo ${i + 1}" />
-              <button type="button" class="btn btn--muted photo-grid__remove" data-action="remove-photo" data-key="${escapeHtml(field.key)}" data-index="${i}" aria-label="Remove photo ${i + 1}">Remove</button>
-            </div>`).join("")}
-        </div>
-        ${photos.length < max ? `
-          <label class="btn btn--muted photo-add" for="${inputId}">${photos.length ? "Add another photo" : "Add photos"}</label>
-          <input type="file" id="${inputId}" class="photo-add__input" accept="image/*" multiple data-action="add-photos" data-key="${escapeHtml(field.key)}" />` : ""}
-        <p class="muted-text">${photos.length} of ${max}. Photos aren't kept on this device if the page reloads.</p>
-        ${state.photoNotice ? `<p class="form-error">${escapeHtml(state.photoNotice)}</p>` : ""}
-        ${error ? `<p class="field__error">${escapeHtml(error)}</p>` : ""}
-      </div>
-    `;
-  }
+  if (field.type === "photos") return photosFieldHtml(field, label, error);
+  if (field.type === "units") return unitsFieldHtml(field, label, error);
+  if (field.type === "payment") return paymentFieldHtml(field, label, error);
 
   if (field.type === "checklist") {
     const ticked = Array.isArray(value) ? value : [];
@@ -1790,6 +2325,134 @@ function fieldHtml(field) {
     control = `<input type="${type}" ${common} ${extra} class="input input--block" value="${escapeHtml(value)}" />`;
   }
   return fieldWrapHtml(field, id, label, control, error);
+}
+
+// The install form's stairlifts: one card per unit, prefilled from the
+// deal's stairlift line items (see unitsPrefill()).
+function unitsFieldHtml(field, label, error) {
+  const key = escapeHtml(field.key);
+  const units = normalizeUnits(state.values[field.key]);
+  const many = units.length > 1;
+  const req = field.required ? ' <span class="field__req" aria-hidden="true">*</span>' : "";
+  const input = (u, i, prop, text, half) => {
+    const id = `field-${field.key}-${i}-${prop}`;
+    const missing = error && !u[prop].trim();
+    const attrs = `id="${id}" data-action="set-unit" data-key="${key}" data-index="${i}" data-prop="${prop}" ${FIELD_NO_AUTOFILL_ATTRS}`;
+    const control = prop === "stairlift_type"
+      ? `<select ${attrs} class="input input--block">
+          <option value="">Choose…</option>
+          ${(field.typeOptions || []).map((o) => `<option value="${escapeHtml(o)}" ${o === u[prop] ? "selected" : ""}>${escapeHtml(o)}</option>`).join("")}
+        </select>`
+      : `<input type="text" ${attrs} class="input input--block" value="${escapeHtml(u[prop])}" />`;
+    return `
+      <div class="field ${half ? "field--half" : "field--full"} ${missing ? "field--error" : ""}">
+        <label class="field__label" for="${id}">${text}${req}</label>
+        ${control}
+      </div>`;
+  };
+  const cards = units.map((u, i) => `
+    <div class="unit-card">
+      ${many ? `
+        <div class="unit-card__head">
+          <strong>Stairlift ${i + 1}</strong>
+          <button type="button" class="btn btn--muted unit-card__remove" data-action="remove-unit" data-key="${key}" data-index="${i}">Remove</button>
+        </div>` : ""}
+      <div class="unit-card__fields">
+        ${input(u, i, "product", "Product", false)}
+        ${input(u, i, "manufacturer", "Manufacturer", true)}
+        ${input(u, i, "serial_numbers", "Serial number", true)}
+        ${input(u, i, "stairlift_type", "Stairlift type", true)}
+      </div>
+    </div>`).join("");
+  return `
+    <fieldset class="field field--full units">
+      <legend class="field__label">${escapeHtml(field.label)}${many ? ` (${units.length})` : ""}</legend>
+      ${cards}
+      <button type="button" class="btn btn--muted units__add" data-action="add-unit" data-key="${key}">Add another stairlift</button>
+      ${error ? `<p class="field__error">${escapeHtml(error)}</p>` : ""}
+    </fieldset>
+  `;
+}
+
+// The install form's payment type, see "payment" above.
+function paymentFieldHtml(field, label, error) {
+  const key = escapeHtml(field.key);
+  const pay = normalizePayment(state.values[field.key]);
+  const p = state.payLink;
+  const method = paymentMethod(pay.method);
+  const outstandingText = p.outstanding != null ? `Amount outstanding on the deal: ${formatMoney(p.outstanding)}` : "";
+  const radios = PAYMENT_METHODS.map((m, i) => `
+    <label class="checklist__item">
+      <input type="radio" name="payment-method-${key}" id="field-${key}-method-${i}" data-action="set-payment-method"
+        data-key="${key}" value="${m.value}" ${pay.method === m.value ? "checked" : ""} />
+      <span>${escapeHtml(m.label)}</span>
+    </label>`).join("");
+
+  let detail = "";
+  if (method?.online) {
+    if (p.busy === "create" || (p.busy === "status" && !pay.link)) {
+      detail = `<div class="panel__loading payment__status"><span class="spinner" aria-hidden="true"></span>${p.busy === "create" ? "Making the payment link…" : "Checking the deal…"}</div>`;
+    } else if (pay.link) {
+      detail = `
+        <div class="payment__link ${pay.link.paid ? "payment__link--paid" : ""}">
+          <div class="payment__link-head">
+            <strong>${pay.link.paid ? "Paid" : "Payment link ready"}</strong>
+            <span>${escapeHtml(formatMoney(pay.link.amount))}</span>
+          </div>
+          <p class="checklist__detail">${pay.link.paid
+            ? "The customer has paid through this link."
+            : "Open it for the customer to pay by card or bank account (ACH). One payment only. This turns green by itself once they've paid."}</p>
+          <div class="voice__row">
+            <a href="${escapeHtml(paymentPageUrl(pay.link.url))}" target="_blank" rel="noopener noreferrer" class="btn ${pay.link.paid ? "btn--muted" : "btn--primary"}">Open the payment page</a>
+          </div>
+        </div>`;
+    } else if (p.message) {
+      detail = `<p class="muted-text payment__status">${escapeHtml(p.message)}</p>`;
+    } else if (!p.error && !p.busy) {
+      // e.g. the draft's link was for an amount that has since changed
+      detail = `
+        <p class="muted-text payment__status">${escapeHtml(outstandingText || "No payment link yet.")}</p>
+        <div class="voice__row"><button type="button" class="btn btn--primary" data-action="retry-payment-link">Make the payment link</button></div>`;
+    }
+    if (p.error) {
+      detail += `
+        <p class="form-error">${escapeHtml(p.error)}</p>
+        <div class="voice__row"><button type="button" class="btn btn--muted" data-action="retry-payment-link" ${p.busy ? "disabled" : ""}>Try again</button></div>`;
+    }
+  } else if (pay.method === "check") {
+    const idA = `field-${key}-check_amount`;
+    const idN = `field-${key}-check_number`;
+    const amountMissing = error && !isFinite(parseMoney(pay.check_amount));
+    detail = `
+      <div class="forms-notice payment__notice">
+        <span><strong>Only if you have the check in hand.</strong> If the customer will mail or drop off a check later, choose
+        <button type="button" class="payment__link-button" data-action="pick-payment-later" data-key="${key}">Payment coming later</button> instead.</span>
+      </div>
+      <div class="field-grid">
+        <div class="field field--half ${amountMissing ? "field--error" : ""}">
+          <label class="field__label" for="${idA}">Check amount <span class="field__req" aria-hidden="true">*</span></label>
+          <input type="text" inputmode="decimal" id="${idA}" data-action="set-payment-check" data-key="${key}" data-prop="check_amount"
+            ${FIELD_NO_AUTOFILL_ATTRS} class="input input--block" placeholder="0.00" value="${escapeHtml(pay.check_amount)}" />
+          ${outstandingText ? `<p class="checklist__detail">${escapeHtml(outstandingText)}</p>` : ""}
+        </div>
+        <div class="field field--half">
+          <label class="field__label" for="${idN}">Check number</label>
+          <input type="text" id="${idN}" data-action="set-payment-check" data-key="${key}" data-prop="check_number"
+            ${FIELD_NO_AUTOFILL_ATTRS} class="input input--block" value="${escapeHtml(pay.check_number)}" />
+        </div>
+      </div>`;
+  } else if (pay.method === "later") {
+    detail = `<p class="muted-text payment__status">Nothing is collected now. The office follows up on the balance.</p>`;
+  }
+
+  return `
+    <fieldset class="field field--full payment">
+      <legend class="field__label">${label}</legend>
+      <div class="checklist">${radios}</div>
+      ${detail}
+      ${error ? `<p class="field__error">${escapeHtml(error)}</p>` : ""}
+    </fieldset>
+  `;
 }
 
 function fieldWrapHtml(field, id, label, control, error) {
@@ -1937,21 +2600,28 @@ function micIcon() {
   return `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="2" width="6" height="12" rx="3"/><path d="M5 10a7 7 0 0 0 14 0M12 17v5"/></svg>`;
 }
 
+// A form section's panel. Sections marked afterNotes (Payment) go after
+// the Notes panel; the rest go before it, in fields.js order.
+function sectionHtml(section) {
+  return `
+      <section class="panel forms-section">
+        <h2 class="section-title">${escapeHtml(section.title)}</h2>
+        <div class="field-grid">${section.fields.map(fieldHtml).join("")}</div>
+      </section>`;
+}
+
 function fillHtml() {
   const form = currentForm();
   const errorCount = Object.keys(state.errors).length;
   return `
     ${recordBannerHtml()}
-    ${form.sections.map((section) => `
-      <section class="panel forms-section">
-        <h2 class="section-title">${escapeHtml(section.title)}</h2>
-        <div class="field-grid">${section.fields.map(fieldHtml).join("")}</div>
-      </section>`).join("")}
+    ${form.sections.filter((s) => !s.afterNotes).map(sectionHtml).join("")}
     ${notesHtml()}
+    ${form.sections.filter((s) => s.afterNotes).map(sectionHtml).join("")}
     <div class="forms-actions">
       ${errorCount ? `<p class="form-error">${errorCount === 1 ? "1 field needs" : `${errorCount} fields need`} attention.</p>` : ""}
       <button type="button" class="btn btn--primary forms-actions__main" data-action="go-review"
-        ${anyVoice((v) => v.status === "transcribing") ? 'disabled title="Waiting for the voice note"' : ""}>Review and sign</button>
+        ${anyVoice((v) => v.status === "transcribing") ? 'disabled title="Waiting for the voice note"' : state.preparingPhotos ? "disabled" : ""}>${state.preparingPhotos ? '<span class="spinner" aria-hidden="true"></span> Getting the photos ready…' : "Review and sign"}</button>
     </div>
   `;
 }
@@ -2004,6 +2674,14 @@ function reviewHtml() {
               <span class="notes-badge notes-badge--internal">${lockIcon()} Team only, not on the PDF</span>
             </div>
             <div class="review__value">${escapeHtml(n.text)}</div>`).join("")}
+        </div>` : ""}
+      ${paymentField() ? `
+        <div class="review__internal">
+          <div class="review__internal-head">
+            <span class="field__label">Payment</span>
+            <span class="notes-badge notes-badge--internal">${lockIcon()} Not on the PDF</span>
+          </div>
+          <div class="review__value">${escapeHtml(paymentSummary(normalizePayment(state.values[paymentField().key])))}</div>
         </div>` : ""}
       <div class="voice__row">
         <button type="button" class="btn btn--muted" data-action="back-to-form" ${locked ? "disabled" : ""}>Edit the form</button>
@@ -2071,10 +2749,30 @@ function doneHtml() {
   const recordUrl = hubspotRecordUrl(state.record.type, state.record.id);
   const dryRun = r.dry_run !== false;
   const files = Array.isArray(r.files) ? r.files : [];
+  const recordLabel = RECORD_TYPE_LABEL[state.record.type].toLowerCase();
+  // What the live submit saved; anything that failed is listed so the tech
+  // can tell the office (the PDF is on the device either way).
+  const problems = dryRun ? [] : [
+    r.pdf_saved === false && "The PDF could not be uploaded to HubSpot. Send the downloaded copy to the office.",
+    r.note_saved === false && `The note could not be added to the ${recordLabel} in HubSpot.`,
+    r.recordings_failed > 0 && "A voice note recording could not be saved to HubSpot.",
+    r.deal_updated === false && "The serial numbers could not be saved on the deal.",
+    r.payment && r.payment.recorded === false && `The check payment could not be recorded in HubSpot${r.payment.message ? ` (${r.payment.message})` : ""}. Tell the office.`,
+  ].filter(Boolean);
+  const pay = paymentField() ? normalizePayment(state.values[paymentField().key]) : null;
+  const unpaidLink = pay && paymentMethod(pay.method)?.online && pay.link && !pay.link.paid ? pay.link : null;
   return `
     <div class="login-card login-card--wide">
       <h2 class="login-card__title">${escapeHtml(currentForm().title)} signed</h2>
-      <p class="login-card__subtitle">The signed PDF downloaded to this device${dryRun ? "." : " and was saved to HubSpot."}</p>
+      <p class="login-card__subtitle">The signed PDF downloaded to this device${dryRun ? "." : problems.length ? ", but not everything saved to HubSpot." : " and was saved to HubSpot."}</p>
+      ${problems.length ? `<div class="forms-notice forms-notice--warn"><ul class="review__files">${problems.map((m) => `<li>${escapeHtml(m)}</li>`).join("")}</ul></div>` : ""}
+      ${!dryRun && r.email_held ? `<p class="muted-text">Emailing the customer isn't turned on yet, so no email was sent. Give them the downloaded PDF another way.</p>` : ""}
+      ${!dryRun && r.payment && r.payment.recorded ? `<p class="muted-text">${escapeHtml(r.payment.message || "The check payment was recorded on the deal.")}</p>` : ""}
+      ${unpaidLink ? `
+        <div class="payment__link">
+          <div class="payment__link-head"><strong>Payment link, not paid yet</strong><span>${escapeHtml(formatMoney(unpaidLink.amount))}</span></div>
+          <div class="voice__row"><a href="${escapeHtml(paymentPageUrl(unpaidLink.url))}" target="_blank" rel="noopener noreferrer" class="btn btn--primary">Open the payment page</a></div>
+        </div>` : ""}
       ${dryRun ? `
         <div class="forms-notice">
           <strong>Test mode:</strong> saving to HubSpot is turned off for now, so nothing was written to the
@@ -2186,6 +2884,18 @@ root.addEventListener("input", (e) => {
       state.notes[t.dataset.kind] = t.value;
       saveDraftSoon();
       break;
+    case "set-payment-check":
+      setPaymentCheck(t.dataset.key, t.dataset.prop, t.value);
+      if (t.dataset.prop === "check_amount" && isFinite(parseMoney(t.value))) {
+        const wrap = t.closest(".payment");
+        wrap?.querySelector(".field--error")?.classList.remove("field--error");
+        wrap?.querySelector(":scope > .field__error")?.remove();
+      }
+      break;
+    case "set-unit":
+      setUnitValue(t.dataset.key, Number(t.dataset.index), t.dataset.prop, t.value);
+      if (t.value.trim()) t.closest(".unit-card .field")?.classList.remove("field--error");
+      break;
     case "set-signer":
       state.signerName = t.value;
       break;
@@ -2206,10 +2916,9 @@ root.addEventListener("change", (e) => {
     // Safari doesn't focus a checkbox on click, so render() has nothing to
     // restore; focus the new copy of it so Tab carries on to the next box.
     document.getElementById(t.id)?.focus({ preventScroll: true });
-  } else if (t.dataset.action === "add-photos") {
-    const files = [...(t.files || [])];
-    t.value = "";
-    if (files.length) addPhotos(t.dataset.key, files);
+  } else if (t.dataset.action === "set-payment-method") {
+    setPaymentMethod(t.dataset.key, t.value);
+    document.getElementById(t.id)?.focus({ preventScroll: true });
   } else if (t.dataset.action === "toggle-email") {
     state.emailCustomer = t.checked;
     if (t.checked && !state.customerEmail) state.customerEmail = state.values.customer_email || "";
@@ -2278,8 +2987,27 @@ document.addEventListener("click", (e) => {
     case "back-to-form":
       backToForm();
       break;
-    case "remove-photo":
-      removePhoto(el.dataset.key, Number(el.dataset.index));
+    case "toggle-photo":
+      togglePhoto(el.dataset.key, el.dataset.id);
+      break;
+    case "add-unit":
+      addUnit(el.dataset.key);
+      break;
+    case "retry-payment-link":
+      paymentLinkRequest("create");
+      break;
+    case "pick-payment-later":
+      setPaymentMethod(el.dataset.key, "later");
+      document.getElementById(`field-${el.dataset.key}-method-${PAYMENT_METHODS.findIndex((m) => m.value === "later")}`)?.focus({ preventScroll: true });
+      break;
+    case "remove-unit":
+      removeUnit(el.dataset.key, Number(el.dataset.index));
+      break;
+    case "retry-photo":
+      fetchPhotoData(el.dataset.key, el.dataset.id);
+      break;
+    case "refresh-cc-photos":
+      loadCompanyCamPhotos();
       break;
     case "clear-signature":
       clearSignature();
