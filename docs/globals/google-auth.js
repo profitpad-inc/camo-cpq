@@ -147,23 +147,74 @@
   // makes that silent when exactly one Google session is available; without
   // it, one-tap still shows a small (still clickless-if-ignored, but visible)
   // account chooser instead of firing the callback outright.
-  function initGoogleAuth(attemptSilentSignIn, onCredential, onLoadError, onReady) {
+  // How long the sign-in button stays hidden behind "Signing you in" while a
+  // silent re-sign-in is expected to succeed, measured from prompt(). Google's
+  // own failure signal can't be relied on to end the wait: under FedCM the
+  // skipped moment is only partly supported, the no-Google-session case isn't
+  // documented to produce one, and notifications "can be received up to 1
+  // minute after the actual event" (Google's GIS JS reference). This is a
+  // chosen value, not a measured one; raise it if re-sign-ins on slow phones
+  // flash the button before the spinner takes over.
+  const SILENT_SIGN_IN_WAIT_MS = 4000;
+
+  function initGoogleAuth(attemptSilentSignIn, silentWait, onCredential, onLoadError, onReady) {
     if (!gisReady()) {
       // Script didn't load (blocked, offline, etc). There's no local fallback,
       // Google has to do the actual signing in, so just surface it instead of
       // leaving an unexplained empty button container.
+      silentWait.end();
       onLoadError("Could not load Google Sign-In. Check your connection and reload.");
       return;
     }
     google.accounts.id.initialize({
       client_id: GOOGLE_CLIENT_ID,
-      callback: (response) => onCredential(response.credential, false),
+      callback: (response) => {
+        // The app's own onCredential takes over the spinner from here.
+        silentWait.cancel();
+        onCredential(response.credential, false);
+      },
       auto_select: true,
     });
     if (attemptSilentSignIn) {
-      google.accounts.id.prompt();
+      silentWait.startTimer();
+      google.accounts.id.prompt((notification) => {
+        // A "credential_returned" dismissal is success, the callback above
+        // handles it; any other dismissal or a skip means show the button.
+        if (notification.isDismissedMoment?.()) {
+          if (notification.getDismissedReason?.() !== "credential_returned") silentWait.end();
+        } else if (notification.isSkippedMoment?.()) {
+          silentWait.end();
+        }
+      });
     }
     onReady();
+  }
+
+  // Tracks the "button hidden while silent sign-in runs" wait. Inactive
+  // waits make every method a no-op. end() reveals the button (app's
+  // onSilentSignIn(false)); cancel() just stops the timer because a credential
+  // arrived and the app is already showing its own spinner for that.
+  function createSilentWait(active, onSilentSignIn) {
+    let pending = active;
+    let timer = null;
+    function stop() {
+      pending = false;
+      clearTimeout(timer);
+    }
+    if (active) onSilentSignIn(true);
+    return {
+      startTimer() {
+        if (pending) timer = setTimeout(() => this.end(), SILENT_SIGN_IN_WAIT_MS);
+      },
+      end() {
+        if (!pending) return;
+        stop();
+        onSilentSignIn(false);
+      },
+      cancel() {
+        stop();
+      },
+    };
   }
 
   // `onCredential(idToken, isStoredSessionReplay)` is the app's own
@@ -177,10 +228,26 @@
   // should NOT call disableAutoSelect() for it (that would block the silent
   // one-tap re-sign-in on the very next reload). Only a genuinely-rejected
   // explicit pick (isStoredSessionReplay false) should disableAutoSelect().
-  function boot({ sessionStore, onCredential, onLoadError, onReady }) {
+  // `onSilentSignIn(waiting)` (optional): called with true when the button
+  // should stay hidden behind the app's "Signing you in" spinner because a
+  // silent re-sign-in is expected, and false when that wait is over without a
+  // credential (show the button). Only used when this visit is a re-sign-in:
+  // an expired stored session, or a reload from reloadForReSignIn(). A first
+  // visit or a visit after sign-out shows the button straight away, since
+  // silent sign-in is unlikely there and hiding it would only slow them down.
+  function boot({ sessionStore, onCredential, onLoadError, onReady, onSilentSignIn = () => {} }) {
     const storedSession = sessionStore.load();
 
-    if (storedSession) {
+    // A stored token past its own `exp` (ID tokens live ~1hr) is certain to
+    // come back 401 while online, so replaying it only cost a wasted n8n
+    // round-trip plus a full page reload before the silent one-tap below
+    // could even start. Online, skip straight to one-tap instead. Offline it
+    // is still replayed: nothing reaches n8n then, the service worker serves
+    // the last good response, and the token only needs to exist.
+    const replay =
+      storedSession && (!navigator.onLine || !isTokenExpired(storedSession.idToken));
+
+    if (replay) {
       // Skip Google's own sign-in flow (and its silent-sign-in prompt) entirely
       // on a returning visit: replay the last verified ID token straight into
       // the app's onCredential() instead. While online, that token still gets
@@ -196,8 +263,14 @@
     // replay instead; if the replay above succeeds, one-tap would just be a
     // redundant round-trip, and if it's still in flight, a second concurrent
     // sign-in call would be wasted work at best.
-    const attemptSilentSignIn = !storedSession;
-    const init = () => initGoogleAuth(attemptSilentSignIn, onCredential, onLoadError, onReady);
+    const attemptSilentSignIn = !replay;
+    const expectSilentSuccess =
+      attemptSilentSignIn && navigator.onLine && (!!storedSession || wasReSignInReload());
+    // Started now, before Google's script has loaded, so the button never
+    // flashes while that script downloads; the timeout only starts at prompt().
+    const silentWait = createSilentWait(expectSilentSuccess, onSilentSignIn);
+    const init = () =>
+      initGoogleAuth(attemptSilentSignIn, silentWait, onCredential, onLoadError, onReady);
 
     // Google Identity Services is still initialized in parallel (not only when
     // there's no stored session) so the explicit "Sign in with Google" button
@@ -222,6 +295,39 @@
         window.addEventListener("load", init);
       }
     }
+  }
+
+  // Reloads the page into a clean sign-in after a stored token was rejected.
+  // Flagged in sessionStorage so the reloaded page can tell this apart from a
+  // visitor pressing refresh: a browser reports both as navigation type
+  // "reload", and the CPQ treats a real refresh as "fetch all pricing sheets
+  // fresh", which made every automatic re-sign-in skip the pricing cache.
+  const AUTH_RELOAD_FLAG = "camo-auth-reload";
+
+  function reloadForReSignIn() {
+    try {
+      sessionStorage.setItem(AUTH_RELOAD_FLAG, "1");
+    } catch {
+      // ignore, worst case the next load refetches pricing
+    }
+    window.location.reload();
+  }
+
+  // Read (and cleared) once when this script loads, so every caller on this
+  // page load sees the same answer and a later manual refresh doesn't.
+  const RE_SIGN_IN_RELOAD = (() => {
+    try {
+      const was = sessionStorage.getItem(AUTH_RELOAD_FLAG) === "1";
+      sessionStorage.removeItem(AUTH_RELOAD_FLAG);
+      return was;
+    } catch {
+      return false;
+    }
+  })();
+
+  // True when this page load came from reloadForReSignIn().
+  function wasReSignInReload() {
+    return RE_SIGN_IN_RELOAD;
   }
 
   // Google Identity Services attaches its button to a live DOM node rather
@@ -291,7 +397,7 @@
           // revoked account, and disabling auto-select would block the silent
           // one-tap re-sign-in that's about to run on the reload.
           sessionStore.clear();
-          window.location.reload();
+          reloadForReSignIn();
         }
         // Any other failure (a network hiccup despite navigator.onLine, a
         // transient 5xx, etc.) isn't worth interrupting an already-working
@@ -319,5 +425,7 @@
     renderButton,
     disableAutoSelect,
     watchResume,
+    reloadForReSignIn,
+    wasReSignInReload,
   };
 })();

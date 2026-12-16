@@ -296,7 +296,7 @@ async function authenticate(idToken, isReplay) {
         // A stored token is only ever from an allowed account, so this is
         // almost always plain expiry: reload into a clean sign-in, where
         // one-tap can sign the tech back in without a click.
-        window.location.reload();
+        CamoAuth.reloadForReSignIn();
         return;
       }
       CamoAuth.disableAutoSelect();
@@ -2248,6 +2248,12 @@ function bootGoogleAuth() {
       render();
     },
     onReady: () => render(),
+    // Keeps the button behind the "Signing you in" spinner while a silent
+    // re-sign-in is expected, see CamoAuth.boot.
+    onSilentSignIn: (waiting) => {
+      state.checkingSession = waiting;
+      render();
+    },
   });
 }
 

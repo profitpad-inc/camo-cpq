@@ -303,7 +303,12 @@ function writePricingCache(data) {
   }
 }
 
+// Read once at load: a reload the app triggered itself to re-sign-in
+// (CamoAuth.reloadForReSignIn) is not the visitor asking for fresh pricing.
+const PAGE_IS_RE_SIGN_IN_RELOAD = CamoAuth.wasReSignInReload();
+
 function isExplicitPageReload() {
+  if (PAGE_IS_RE_SIGN_IN_RELOAD) return false;
   try {
     const [nav] = performance.getEntriesByType("navigation");
     return nav?.type === "reload";
@@ -1231,7 +1236,7 @@ async function authenticateWithGoogle(idToken, isStoredSessionReplay = false) {
       }
     }
     if (e.code === "unauthorized" && isStoredSessionReplay) {
-      window.location.reload();
+      CamoAuth.reloadForReSignIn();
       return;
     }
     state.authError =
@@ -3796,6 +3801,12 @@ function bootGoogleAuth() {
     // Re-render once Google is initialized so renderGoogleButton() can draw
     // the button into its placeholder.
     onReady: () => render(),
+    // Keeps the button behind the "Signing you in" spinner while a silent
+    // re-sign-in is expected, see CamoAuth.boot.
+    onSilentSignIn: (waiting) => {
+      state.checkingGoogleSession = waiting;
+      render();
+    },
   });
 }
 
