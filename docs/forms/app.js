@@ -154,8 +154,16 @@ const state = {
   signerName: "",
   signerRelationship: "",
   signatureDataUrl: null,
+  // The customer email, set up in the send screen (emailModalFormHtml()); it
+  // goes out with "Confirm and save". customerEmail is only the first address.
   emailCustomer: false,
   customerEmail: "",
+  emailChips: [],
+  emailDraft: "",
+  emailSubject: "",
+  emailNote: "",
+  emailModalOpen: false,
+  emailModalError: null,
   reviewErrors: {},
 
   // submit
@@ -496,6 +504,12 @@ function openRecord(data) {
   state.signatureDataUrl = null;
   state.customerEmail = state.contact?.email || "";
   state.emailCustomer = false;
+  state.emailChips = [];
+  state.emailDraft = "";
+  state.emailSubject = "";
+  state.emailNote = "";
+  state.emailModalOpen = false;
+  state.emailModalError = null;
   state.reviewErrors = {};
   state.result = null;
   state.submitError = null;
@@ -1194,7 +1208,7 @@ function togglePhoto(key, id) {
 // later". A paid link is never touched. The check itself is recorded on
 // submit.
 const PAYMENT_METHODS = [
-  { value: "card", label: "Credit card", online: true, note: "Adds a 2.9% processing fee. ACH has no fee." },
+  { value: "card", label: "Credit card", online: true, note: "Adds a 3% processing fee. ACH has no fee." },
   { value: "ach", label: "ACH (bank transfer)", online: true },
   { value: "check", label: "Check" },
   { value: "later", label: "Payment coming later" },
@@ -1785,7 +1799,10 @@ function validateReview() {
   const errors = {};
   if (!state.signatureDataUrl) errors.signature = "The customer needs to sign.";
   if (!state.signerName.trim()) errors.signerName = "Enter the name of the person signing.";
-  if (state.emailCustomer && !isValidEmail(state.customerEmail)) errors.customerEmail = "Enter a valid email to send the copy to.";
+  if (state.emailCustomer) {
+    const bad = emailRecipientsError(state.emailChips);
+    if (bad) errors.customerEmail = bad;
+  }
   state.reviewErrors = errors;
   return Object.keys(errors).length === 0;
 }
@@ -1875,7 +1892,9 @@ function buildPayload(signedAt) {
     tech_name: state.userName || "",
     tech_email: state.userEmail || "",
     email_customer: state.emailCustomer,
-    customer_email: state.emailCustomer ? state.customerEmail.trim() : null,
+    customer_email: state.emailCustomer ? state.emailChips.join(", ") : null,
+    email_subject: state.emailCustomer ? state.emailSubject.trim() : null,
+    email_note: state.emailCustomer ? state.emailNote.trim() : null,
     pdf_file_name: state.pdfFileName,
   };
 }
@@ -2510,7 +2529,7 @@ function paymentFieldHtml(field, label, error) {
           </div>
           <p class="checklist__detail">${pay.link.paid
             ? "The customer has paid through this link."
-            : "Open it for the customer to pay by card (adds a 2.9% processing fee) or bank account (ACH, no fee). One payment only. This turns green by itself once they've paid."}</p>
+            : "Open it for the customer to pay by card (adds a 3% processing fee) or bank account (ACH, no fee). One payment only. This turns green by itself once they've paid."}</p>
           <div class="voice__row">
             <a href="${escapeHtml(paymentPageUrl(pay.link.url))}" target="_blank" rel="noopener noreferrer" class="btn ${pay.link.paid ? "btn--muted" : "btn--primary"}">Open the payment page</a>
             ${pay.link.paid ? "" : `<button type="button" class="btn btn--muted" data-action="open-payment-qr" aria-haspopup="dialog">Show QR code</button>`}
@@ -2552,7 +2571,7 @@ function paymentFieldHtml(field, label, error) {
         </div>
       </div>`;
   } else if (pay.method === "later") {
-    detail = `<p class="muted-text payment__status">Nothing is collected now. The office follows up on the balance.</p>`;
+    detail = `<p class="muted-text payment__status">Nothing is collected now. The office follows up on the final payment.</p>`;
   }
 
   return `
@@ -2996,18 +3015,17 @@ function reviewHtml() {
 
     <section class="panel forms-section">
       <h2 class="section-title">Copy to the customer</h2>
-      <label class="checklist__item">
-        <input type="checkbox" id="email-customer-toggle" data-action="toggle-email" ${state.emailCustomer ? "checked" : ""} ${locked ? "disabled" : ""} />
-        <span>Email the signed copy to the customer</span>
-      </label>
-      ${state.emailCustomer ? `<p class="muted-text">${escapeHtml(customerEmailFromNote())}</p>` : ""}
       ${state.emailCustomer ? `
-        <div class="field ${e.customerEmail ? "field--error" : ""}">
-          <label class="field__label" for="customer-email">Send to</label>
-          <input type="email" id="customer-email" data-action="set-customer-email" ${FIELD_NO_AUTOFILL_ATTRS} class="input input--block"
-            value="${escapeHtml(state.customerEmail)}" ${locked ? "disabled" : ""} />
-          ${e.customerEmail ? `<p class="field__error">${escapeHtml(e.customerEmail)}</p>` : ""}
-        </div>` : ""}
+        <p class="muted-text">The signed copy will be emailed to ${escapeHtml(state.emailChips.join(", "))} when you confirm.</p>
+        ${e.customerEmail ? `<p class="field__error">${escapeHtml(e.customerEmail)}</p>` : ""}
+        <div class="voice__row">
+          <button type="button" class="btn btn--muted" data-action="open-email-modal" aria-haspopup="dialog" ${locked ? "disabled" : ""}>Edit the email</button>
+          <button type="button" class="btn btn--muted" data-action="skip-email" ${locked ? "disabled" : ""}>Don't email</button>
+        </div>` : `
+        <p class="muted-text">No email will be sent.</p>
+        <div class="voice__row">
+          <button type="button" class="btn btn--muted" data-action="open-email-modal" aria-haspopup="dialog" ${locked ? "disabled" : ""}>Email the signed copy</button>
+        </div>`}
     </section>
 
     <div class="forms-actions">
@@ -3020,18 +3038,292 @@ function reviewHtml() {
   `;
 }
 
-// n8n ("camo gmail send") emails the customer through Gmail as the signed-in
-// tech when they're on the camobility.com Workspace, otherwise as
-// CUSTOMER_EMAIL_FALLBACK_FROM with Reply-To set to them. This mirrors that
-// rule for the hint only; n8n decides from the verified Google token.
+// --- customer email send screen ---
+// Same screen as the CPQ's Send Quote (recipient chips, subject, note, a
+// preview of the email, the document on the right); it reuses that modal's
+// classes from ../cpq/styles.css. The email itself still goes out with
+// "Confirm and save": camo forms submit sends it through "camo gmail send"
+// as the signed-in tech when they're on the camobility.com Workspace,
+// otherwise as CUSTOMER_EMAIL_FALLBACK_FROM with Reply-To set to them. This
+// mirrors that rule, and n8n's email body (its `prepare` node), for the
+// preview only; n8n decides the sender from the verified Google token.
 const CUSTOMER_EMAIL_SENDER_DOMAIN = "camobility.com";
 const CUSTOMER_EMAIL_FALLBACK_FROM = "dominic@camobility.com";
 
-function customerEmailFromNote() {
+function customerEmailFrom() {
   const email = (state.userEmail || "").toLowerCase();
-  if (email.endsWith("@" + CUSTOMER_EMAIL_SENDER_DOMAIN)) return `Sent from your Gmail (${email}), so replies come to you.`;
-  return `Sent from ${CUSTOMER_EMAIL_FALLBACK_FROM}, with replies going to ${email || "you"}.`;
+  if (email.endsWith("@" + CUSTOMER_EMAIL_SENDER_DOMAIN)) return { from: email, replyTo: null };
+  return { from: CUSTOMER_EMAIL_FALLBACK_FROM, replyTo: email || null };
 }
+
+function defaultEmailSubject() {
+  return `Your signed ${currentForm().title} form, California Mobility`;
+}
+
+function emailRecipientsError(list) {
+  if (!list.length) return "Add at least one email address to send the copy to.";
+  const bad = list.find((a) => !isValidEmail(a));
+  return bad ? `"${bad}" isn't a valid email address.` : null;
+}
+
+// Every chip plus whatever is still typed in the draft.
+function emailRecipients() {
+  const draft = state.emailDraft.trim();
+  return draft ? [...state.emailChips, draft] : state.emailChips.slice();
+}
+
+function emailBodyHtml() {
+  const firstName = (state.signerName.trim() || state.values.customer_name || "").split(" ")[0];
+  const note = state.emailNote.trim();
+  return `
+    <p>Hi ${escapeHtml(firstName)},</p>
+    <p>Thank you for choosing California Mobility. Attached is a copy of your signed ${escapeHtml(currentForm().title.toLowerCase())} form from ${escapeHtml(formatSignedAt(new Date().toISOString()))}.</p>
+    ${note ? `<p>${escapeHtml(note).replace(/\n/g, "<br>")}</p>` : ""}
+    <p>If you have any questions, just reply to this email.</p>
+    <p>California Mobility</p>`;
+}
+
+function emailChipInputHtml() {
+  return `
+    <div class="chip-input" data-action="focus-email-draft">
+      ${state.emailChips.map((email, i) => `
+        <span class="chip">
+          ${escapeHtml(email)}
+          <button type="button" class="chip__remove" data-action="remove-email-chip" data-index="${i}"
+            aria-label="Remove ${escapeHtml(email)}">&times;</button>
+        </span>`).join("")}
+      <input type="text" id="form-email-draft" data-email="draft" class="chip-input__field" ${FIELD_NO_AUTOFILL_ATTRS}
+        placeholder="${state.emailChips.length ? "" : "name@example.com, other@example.com"}"
+        value="${escapeHtml(state.emailDraft)}" />
+    </div>`;
+}
+
+function emailModalFormHtml() {
+  const { from, replyTo } = customerEmailFrom();
+  const to = emailRecipients();
+  const row = (label, value) => `
+    <div class="email-preview__row">
+      <span class="email-preview__label">${label}</span>
+      <span class="email-preview__value">${value}</span>
+    </div>`;
+  return `
+    <h2 class="section-title" id="form-email-title">Email the signed copy</h2>
+
+    <div class="stack-3">
+      <div>
+        <label class="field-label" for="form-email-draft">Recipient email address(es)</label>
+        ${emailChipInputHtml()}
+      </div>
+      <div>
+        <label class="field-label" for="form-email-subject">Subject</label>
+        <input type="text" id="form-email-subject" data-email="subject" class="input input--block" ${FIELD_NO_AUTOFILL_ATTRS}
+          value="${escapeHtml(state.emailSubject)}" />
+      </div>
+      <div>
+        <label class="field-label" for="form-email-note">Note</label>
+        <textarea id="form-email-note" data-email="note" class="input input--block textarea" rows="3" ${FIELD_NO_AUTOFILL_ATTRS}
+          placeholder="Anything else you'd like to tell them">${escapeHtml(state.emailNote)}</textarea>
+      </div>
+    </div>
+
+    <div class="email-preview">
+      ${row("From", escapeHtml(from))}
+      ${replyTo ? row("Reply-To", escapeHtml(replyTo)) : ""}
+      ${row("To", to.length ? escapeHtml(to.join(", ")) : `<span class="muted-text">None yet</span>`)}
+      ${row("Subject", escapeHtml(state.emailSubject))}
+      ${row("Attached", escapeHtml(pdfFileName(new Date().toISOString())))}
+      <div class="email-preview__body">${emailBodyHtml()}</div>
+    </div>
+
+    ${state.emailModalError ? `<p class="form-error">${escapeHtml(state.emailModalError)}</p>` : ""}
+    <p class="muted-text">It goes out with the signed PDF when you tap Confirm and save.</p>
+
+    <button type="button" data-action="save-email" class="btn btn--primary btn--block" ${to.length ? "" : "disabled"}>
+      Email it when I confirm
+    </button>`;
+}
+
+// Built once on <body>, outside #app, like the CPQ's modal: only the form
+// side re-renders as the tech types, the document pages are redrawn only
+// when the preview changes.
+let emailModalEl = null;
+let emailFormEl = null;
+let emailPagesEl = null;
+let emailPagesKey = null;
+let emailReturnFocus = null;
+
+function ensureEmailModal() {
+  if (emailModalEl) return;
+  emailModalEl = document.createElement("div");
+  emailModalEl.className = "quote-email-modal";
+  emailModalEl.style.display = "none";
+  emailModalEl.innerHTML = `
+    <div class="quote-email-modal__panel" role="dialog" aria-modal="true" aria-labelledby="form-email-title">
+      <div class="quote-email-modal__header">
+        <button type="button" data-action="close-email-modal" class="quote-email-modal__close" aria-label="Close">&times;</button>
+      </div>
+      <div class="send-quote">
+        <div class="send-quote__form" id="form-email-form"></div>
+        <div class="send-quote__preview send-form__pages" id="form-email-pages"></div>
+      </div>
+    </div>`;
+  // a click on the dimmed backdrop (not the panel) closes it
+  emailModalEl.addEventListener("click", (e) => {
+    if (e.target === emailModalEl) closeEmailModal();
+  });
+  emailModalEl.addEventListener("input", (e) => {
+    const kind = e.target.dataset.email;
+    if (kind === "draft") setEmailDraft(e.target.value);
+    else if (kind === "subject") state.emailSubject = e.target.value;
+    else if (kind === "note") state.emailNote = e.target.value;
+    else return;
+    state.emailModalError = null;
+    renderEmailModal();
+  });
+  emailModalEl.addEventListener("keydown", (e) => {
+    if (e.target.dataset.email !== "draft") return;
+    if (e.key === "Enter") {
+      e.preventDefault();
+      commitEmailDraft();
+    } else if (e.key === "Backspace" && state.emailDraft === "" && state.emailChips.length) {
+      // un-tile the last chip back into editable text, like the CPQ
+      e.preventDefault();
+      state.emailDraft = state.emailChips.pop();
+      renderEmailModal();
+    }
+  });
+  // Each keystroke re-renders the form, which fires focusout on the old
+  // input; only tile the draft once focus has really left it.
+  emailModalEl.addEventListener("focusout", (e) => {
+    if (e.target.dataset.email !== "draft") return;
+    setTimeout(() => {
+      if (emailModalEl && document.activeElement?.id !== "form-email-draft" && state.emailDraft.trim()) commitEmailDraft();
+    }, 0);
+  });
+  document.body.appendChild(emailModalEl);
+  emailFormEl = emailModalEl.querySelector("#form-email-form");
+  emailPagesEl = emailModalEl.querySelector("#form-email-pages");
+}
+
+// Splits on comma or whitespace as they type, turning each finished address
+// into a chip.
+function setEmailDraft(value) {
+  const parts = value.split(/[,;\s]+/);
+  if (parts.length > 1) {
+    state.emailChips.push(...parts.slice(0, -1).map((x) => x.trim()).filter(Boolean));
+    state.emailDraft = parts[parts.length - 1];
+  } else {
+    state.emailDraft = value;
+  }
+}
+
+function commitEmailDraft() {
+  const email = state.emailDraft.trim();
+  if (email) state.emailChips.push(email);
+  state.emailDraft = "";
+  renderEmailModal();
+}
+
+function emailPagesHtml() {
+  const p = state.preview || emptyPreview();
+  if (!p.pages || !p.pages.length) {
+    return `<div class="panel__loading"><span class="spinner" aria-hidden="true"></span>Building the preview…</div>`;
+  }
+  return p.pages.map((url, i) => `<img class="pdf-preview__page" src="${url}" alt="Page ${i + 1} of ${p.total}" />`).join("");
+}
+
+function renderEmailModal() {
+  const open = state.emailModalOpen && state.authed && state.step === "review";
+  if (!open) {
+    if (emailModalEl && emailModalEl.style.display !== "none") {
+      emailModalEl.style.display = "none";
+      document.body.classList.remove("pay-qr-open");
+      const shell = document.querySelector(".app-shell");
+      if (shell) shell.inert = false;
+      const back = emailReturnFocus?.isConnected ? emailReturnFocus : root.querySelector('[data-action="open-email-modal"]');
+      emailReturnFocus = null;
+      back?.focus?.({ preventScroll: true });
+    }
+    state.emailModalOpen = false;
+    return;
+  }
+  ensureEmailModal();
+  if (emailModalEl.style.display === "none") {
+    emailModalEl.style.display = "flex";
+    document.body.classList.add("pay-qr-open"); // locks the page scroll
+    const shell = document.querySelector(".app-shell");
+    if (shell) shell.inert = true;
+  }
+  const active = document.activeElement;
+  const saved = active && active.id && emailModalEl.contains(active)
+    ? { id: active.id, start: active.selectionStart, end: active.selectionEnd }
+    : null;
+  emailFormEl.innerHTML = emailModalFormHtml();
+  if (saved) {
+    const el = document.getElementById(saved.id);
+    el?.focus({ preventScroll: true });
+    try {
+      if (saved.start != null) el.setSelectionRange(saved.start, saved.end);
+    } catch {
+      // not a text input
+    }
+  }
+  const p = state.preview || emptyPreview();
+  const key = `${p.status}:${(p.pages || []).length}:${p.pdfUrl || ""}`;
+  if (key !== emailPagesKey) {
+    emailPagesKey = key;
+    emailPagesEl.innerHTML = emailPagesHtml();
+  }
+}
+
+function openEmailModal() {
+  if (state.submitting || state.pdfBlob) return;
+  if (!state.emailChips.length && !state.emailDraft) {
+    const start = state.customerEmail || state.values.customer_email || state.contact?.email || "";
+    if (isValidEmail(start)) state.emailChips = [start.trim()];
+  }
+  if (!state.emailSubject.trim()) state.emailSubject = defaultEmailSubject();
+  state.emailModalError = null;
+  emailReturnFocus = document.activeElement;
+  state.emailModalOpen = true;
+  renderEmailModal();
+  const first = state.emailChips.length ? "form-email-subject" : "form-email-draft";
+  document.getElementById(first)?.focus({ preventScroll: true });
+}
+
+function closeEmailModal() {
+  // anything left in the draft is kept as a chip for next time
+  if (state.emailDraft.trim()) {
+    state.emailChips.push(state.emailDraft.trim());
+    state.emailDraft = "";
+  }
+  state.emailModalOpen = false;
+  renderEmailModal();
+}
+
+function saveEmailModal() {
+  const list = emailRecipients();
+  const bad = emailRecipientsError(list);
+  if (bad) {
+    state.emailModalError = bad;
+    renderEmailModal();
+    return;
+  }
+  state.emailChips = list;
+  state.emailDraft = "";
+  if (!state.emailSubject.trim()) state.emailSubject = defaultEmailSubject();
+  state.emailCustomer = true;
+  delete state.reviewErrors.customerEmail;
+  state.emailModalOpen = false;
+  render();
+}
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape" && state.emailModalOpen && !payQrModalEl) {
+    e.preventDefault();
+    closeEmailModal();
+  }
+});
 
 function doneHtml() {
   if (!state.result && state.completedPdfUrl) return alreadyDoneHtml();
@@ -3175,6 +3467,7 @@ function render() {
   mountSignaturePad();
   mountDatePickers();
   syncPayQrModal();
+  renderEmailModal();
 }
 
 // --- events ---
@@ -3215,9 +3508,6 @@ root.addEventListener("input", (e) => {
     case "set-relationship":
       state.signerRelationship = t.value;
       break;
-    case "set-customer-email":
-      state.customerEmail = t.value;
-      break;
   }
 });
 
@@ -3231,11 +3521,6 @@ root.addEventListener("change", (e) => {
     document.getElementById(t.id)?.focus({ preventScroll: true });
   } else if (t.dataset.action === "set-payment-method") {
     setPaymentMethod(t.dataset.key, t.value);
-    document.getElementById(t.id)?.focus({ preventScroll: true });
-  } else if (t.dataset.action === "toggle-email") {
-    state.emailCustomer = t.checked;
-    if (t.checked && !state.customerEmail) state.customerEmail = state.values.customer_email || "";
-    render();
     document.getElementById(t.id)?.focus({ preventScroll: true });
   }
 });
@@ -3334,6 +3619,28 @@ document.addEventListener("click", (e) => {
       break;
     case "confirm":
       confirmAndSubmit();
+      break;
+    case "open-email-modal":
+      openEmailModal();
+      break;
+    case "close-email-modal":
+      closeEmailModal();
+      break;
+    case "skip-email":
+      state.emailCustomer = false;
+      delete state.reviewErrors.customerEmail;
+      render();
+      break;
+    case "save-email":
+      saveEmailModal();
+      break;
+    case "remove-email-chip":
+      state.emailChips.splice(Number(el.dataset.index), 1);
+      state.emailModalError = null;
+      renderEmailModal();
+      break;
+    case "focus-email-draft":
+      document.getElementById("form-email-draft")?.focus();
       break;
     case "download-again":
       if (state.pdfBlob) downloadBlob(state.pdfBlob, state.pdfFileName);

@@ -821,3 +821,22 @@ body.pay-qr-open {
 .search-empty {
   margin-top: 0.75rem;
 }
+
+/* The customer email's send screen (emailModalFormHtml() in app.js) reuses
+   the CPQ's Send Quote modal from ../cpq/styles.css; only the right pane
+   differs: the signed form's preview pages instead of the quote iframe, so
+   this pane scrolls itself. */
+@media (min-width: 900px) {
+  .send-form__pages {
+    overflow-y: auto;
+    padding: 1.5rem;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 1rem;
+  }
+}
+
+.send-form__pages .pdf-preview__page {
+  max-width: 50rem;
+}

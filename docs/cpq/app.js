@@ -1972,9 +1972,13 @@ function buildQuoteEmailBodyHtml() {
   const quoteHref = state.quoteLink
     ? `href="${escapeHtml(state.quoteLink)}" target="_blank"`
     : "";
-  return `<div id="email_body"><p>Click to <a ${quoteHref}>view your quote</a>!<br>${
-    note ? `<p>${escapeHtml(note)}</p>` : ""
-  }</div>`;
+  // Keep the rep's line breaks: a blank line starts a new paragraph, a
+  // single newline becomes a <br>.
+  const noteHtml = note
+    .split(/\n\s*\n/)
+    .map((para) => `<p>${escapeHtml(para.trim()).replace(/\r?\n/g, "<br>")}</p>`)
+    .join("");
+  return `<div id="email_body"><p>Click to <a ${quoteHref}>view your quote</a>!</p>${noteHtml}</div>`;
 }
 
 function buildQuoteEmailSubject() {
@@ -2896,7 +2900,7 @@ function summarySectionHtml() {
     }
     ${
       state.quoteLink
-        ? `<a href="${escapeHtml(state.quoteLink)}" target="_blank" rel="noopener noreferrer" class="btn btn--gold">Sign Quote</a>
+        ? `<a href="${escapeHtml(state.quoteLink)}" target="_blank" rel="noopener noreferrer" class="btn btn--gold">View Quote</a>
            <button type="button" data-action="open-send-quote" class="btn btn--gold">Send Quote</button>`
         : ""
     }
@@ -3004,9 +3008,10 @@ function summarySectionHtml() {
 // Payment schedule rows under the Total, in light grey. Same rule as the HubSpot
 // quote template (camo-quote-bold.html), keep the two in step:
 // Deposit: $1,000 or 10% of the total, whichever is lower, rounded to the nearest $50.
-// If what's left after the deposit is under $10,000: Payment 2 is all of it,
-// and there is no Payment 3 row.
-// Otherwise: Payment 2 is half of it, Payment 3 the rest, so they add up to the total.
+// If what's left after the deposit is under $10,000: the Final payment is all of it,
+// and there is no Progress payment row.
+// Otherwise: the Progress payment is half of it, the Final payment the rest, so they
+// add up to the total.
 // The n8n "camo payment links" workflow makes the payment links on the same rule.
 function paymentScheduleRowsHtml(total, showCostColumn) {
   const depositRounded = Math.round((total * 0.1) / 50) * 50;
@@ -3024,8 +3029,8 @@ function paymentScheduleRowsHtml(total, showCostColumn) {
             </tr>`;
   return [
     row("Deposit", currency.format(deposit), "totals-table__schedule--first"),
-    row("Payment 2", currency.format(payment2)),
-    singlePayment ? "" : row("Payment 3", currency.format(payment3)),
+    singlePayment ? "" : row("Progress payment", currency.format(payment2)),
+    row("Final payment", currency.format(singlePayment ? payment2 : payment3)),
   ].join("");
 }
 
