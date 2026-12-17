@@ -522,7 +522,7 @@ Added 2026-12-17. California Mobility's four contract documents (received as Wor
 ### Contract documents: not done yet
 
 - **"Click to review" links** in the Purchase Agreement's Contract Documents list (items 2 Terms of Sale, 3 Limited Warranty Statement, 4 Installation Requirements) were removed because the PDFs they point to don't exist yet. Add them back as links in `docs/documents/purchase-agreement.html` once the PDFs (or a decision to point at the `docs/documents/` pages) arrive, then run the sync script.
-- **Cancellation email** (Purchase Agreement cancellation notice section and both Notice of Cancellation copies, 3 places) and **warranty email** (Limited Warranty Statement section 6) are still the highlighted placeholders `[CANCELLATION EMAIL]` / `[WARRANTY EMAIL]` (`.doc-todo`). Do not go live until they are replaced.
+- **Cancellation and warranty email: interim address.** Set to `support@californiamobility.com` on 2026-12-17, by request, in the Purchase Agreement (cancellation notice section and both Notice of Cancellation copies, 3 places) and the Limited Warranty Statement (section 6). **A new email address is coming soon**; when it arrives, replace it in `docs/documents/purchase-agreement.html` and `limited-warranty-statement.html` (grep `support@californiamobility.com`), run the sync script and re-upload the template. The `.doc-todo` highlight class in `documents.css` is now unused but kept for future placeholders.
 - Coverage periods and any source for the start/completion dates and lead time, if the client wants them pre-filled instead of handwritten.
 - Pushing `docs/documents/` (the links 404 until it is on GitHub Pages) and uploading the template and CSS to HubSpot.
 
