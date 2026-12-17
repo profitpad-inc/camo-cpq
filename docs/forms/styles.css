@@ -840,3 +840,9 @@ body.pay-qr-open {
 .send-form__pages .pdf-preview__page {
   max-width: 50rem;
 }
+
+/* The forms' larger chip text left too little room for the CPQ's 8rem
+   draft input, so it dropped to an empty second line under one address. */
+.send-form .chip-input__field {
+  min-width: 4rem;
+}

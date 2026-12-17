@@ -1,0 +1,314 @@
+/* Contract documents linked from the HubSpot quote (Camo CPQ Bold).
+   The page shell rules sit at the top. Everything between the content
+   markers styles the document text itself and is copied, unchanged, into
+   the quote template's print CSS by tools/build_quote_attachments.py, so the
+   web page and the quote PDF look the same. Keep content rules scoped to
+   .doc-content and free of CSS variables. */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  background-color: #eef3f5;
+}
+
+body {
+  margin: 0;
+  font-family: Arial, Helvetica, sans-serif;
+  color: #333333;
+  -webkit-print-color-adjust: exact;
+  print-color-adjust: exact;
+}
+
+.doc-site-header {
+  max-width: 860px;
+  margin: 0 auto;
+  padding: 28px 40px 20px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 24px;
+  background-color: #ffffff;
+  border-top: 10px solid #56b0cb;
+  border-image: linear-gradient(90deg, #56b0cb, #ddb244) 1;
+}
+
+.doc-site-header__logo {
+  width: 220px;
+  max-width: 45%;
+  height: auto;
+}
+
+.doc-site-header__company {
+  font-size: 12px;
+  line-height: 1.6;
+  color: #666666;
+  text-align: right;
+}
+
+.doc {
+  position: relative;
+  max-width: 860px;
+  margin: 0 auto 48px;
+  padding: 8px 40px 48px;
+  background-color: #ffffff;
+}
+
+.doc-print {
+  position: absolute;
+  top: 8px;
+  right: 40px;
+  padding: 8px 16px;
+  border: 1px solid #cfe3ea;
+  border-radius: 9999px;
+  background-color: #f4f9fb;
+  color: #4a9ab8;
+  font: 700 12px Arial, Helvetica, sans-serif;
+  cursor: pointer;
+}
+
+.doc-print:hover {
+  background-color: #eaf6fa;
+}
+
+@media (max-width: 640px) {
+  .doc-site-header {
+    flex-direction: column;
+    padding: 20px;
+  }
+
+  .doc-site-header__company {
+    text-align: left;
+  }
+
+  .doc {
+    padding: 56px 20px 32px;
+  }
+
+  .doc-print {
+    right: 20px;
+  }
+}
+
+@media print {
+  html {
+    background-color: #ffffff;
+  }
+
+  .doc-site-header,
+  .doc {
+    max-width: none;
+    margin: 0;
+    padding-left: 0;
+    padding-right: 0;
+  }
+
+  .doc-print {
+    display: none;
+  }
+}
+
+/* content:start */
+.doc-content {
+  font-size: 12.5px;
+  line-height: 1.6;
+  color: #333333;
+}
+
+.doc-content .doc-title {
+  font-size: 22px;
+  font-weight: 800;
+  color: #1a1a1a;
+  margin: 0 0 4px;
+}
+
+.doc-content .doc-meta {
+  font-size: 12px;
+  color: #7c8a94;
+  margin: 0 0 20px;
+}
+
+.doc-content h3 {
+  font-size: 13.5px;
+  color: #1a1a1a;
+  margin: 20px 0 6px;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.doc-content h4 {
+  font-size: 14px;
+  font-weight: 800;
+  color: #1a1a1a;
+  margin: 22px 0 8px;
+  break-after: avoid;
+  page-break-after: avoid;
+}
+
+.doc-content p,
+.doc-content li {
+  margin: 0 0 8px;
+}
+
+.doc-content ul,
+.doc-content ol {
+  margin: 0 0 10px;
+  padding-left: 24px;
+}
+
+.doc-content .doc-center {
+  text-align: center;
+}
+
+.doc-content .doc-justify {
+  text-align: justify;
+}
+
+.doc-content .doc-strong {
+  font-weight: 700;
+}
+
+.doc-content .doc-check {
+  font-size: 14px;
+}
+
+.doc-content .doc-table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 8px 0 16px;
+  font-size: 12px;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.doc-content .doc-table th,
+.doc-content .doc-table td {
+  border: 1px solid #cfe3ea;
+  padding: 6px 8px;
+  text-align: left;
+  vertical-align: top;
+}
+
+.doc-content .doc-table thead th {
+  background-color: #eaf6fa;
+  color: #4a9ab8;
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+}
+
+.doc-content .doc-table .doc-table__amount {
+  width: 120px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.doc-content .doc-table--fields td {
+  width: 50%;
+  padding: 8px 10px 10px;
+}
+
+.doc-content .doc-table--form th {
+  width: 34%;
+  font-size: 12px;
+  font-weight: 700;
+  color: #1a1a1a;
+  background-color: #f4f9fb;
+}
+
+.doc-content .doc-table--form td {
+  height: 64px;
+}
+
+.doc-content .doc-label {
+  display: block;
+  margin-bottom: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+  color: #7c8a94;
+}
+
+/* A fill-in: blank line until a value is filled in. */
+.doc-content .fill:empty,
+.doc-content .blank {
+  display: inline-block;
+  min-width: 150px;
+  height: 1.1em;
+  border-bottom: 1px solid #333333;
+  vertical-align: bottom;
+}
+
+.doc-content .blank--short {
+  min-width: 70px;
+}
+
+.doc-content .doc-table .fill:empty,
+.doc-content .doc-table .blank {
+  min-width: 0;
+  width: 100%;
+}
+
+.doc-content .doc-table--fields .blank--short {
+  width: 70px;
+}
+
+.doc-content .fill {
+  font-weight: 700;
+}
+
+/* A value still to be supplied before this goes to customers. */
+.doc-content .doc-todo {
+  background-color: #fff3a3;
+}
+
+.doc-content .sig-grid {
+  display: flex;
+  gap: 40px;
+  margin: 36px 0 12px;
+  break-inside: avoid;
+  page-break-inside: avoid;
+}
+
+.doc-content .sig {
+  flex: 1 1 0;
+}
+
+.doc-content .sig__line {
+  display: block;
+  height: 36px;
+  border-bottom: 1px solid #333333;
+}
+
+.doc-content .sig__label {
+  display: block;
+  margin-top: 4px;
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.3px;
+  color: #7c8a94;
+}
+
+/* On paper each of these starts a new page; on screen a rule separates them. */
+.doc-content .doc-break {
+  margin-top: 36px;
+  padding-top: 8px;
+  border-top: 1px solid #cfe3ea;
+}
+
+@media print {
+  .doc-content .doc-break {
+    margin-top: 0;
+    padding-top: 0;
+    border-top: 0;
+    break-before: page;
+    page-break-before: always;
+  }
+}
+/* content:end */

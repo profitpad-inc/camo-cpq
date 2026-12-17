@@ -3155,7 +3155,7 @@ let emailReturnFocus = null;
 function ensureEmailModal() {
   if (emailModalEl) return;
   emailModalEl = document.createElement("div");
-  emailModalEl.className = "quote-email-modal";
+  emailModalEl.className = "quote-email-modal send-form";
   emailModalEl.style.display = "none";
   emailModalEl.innerHTML = `
     <div class="quote-email-modal__panel" role="dialog" aria-modal="true" aria-labelledby="form-email-title">
