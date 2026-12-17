@@ -3000,6 +3000,7 @@ function reviewHtml() {
         <input type="checkbox" id="email-customer-toggle" data-action="toggle-email" ${state.emailCustomer ? "checked" : ""} ${locked ? "disabled" : ""} />
         <span>Email the signed copy to the customer</span>
       </label>
+      ${state.emailCustomer ? `<p class="muted-text">${escapeHtml(customerEmailFromNote())}</p>` : ""}
       ${state.emailCustomer ? `
         <div class="field ${e.customerEmail ? "field--error" : ""}">
           <label class="field__label" for="customer-email">Send to</label>
@@ -3019,6 +3020,19 @@ function reviewHtml() {
   `;
 }
 
+// n8n ("camo gmail send") emails the customer through Gmail as the signed-in
+// tech when they're on the camobility.com Workspace, otherwise as
+// CUSTOMER_EMAIL_FALLBACK_FROM with Reply-To set to them. This mirrors that
+// rule for the hint only; n8n decides from the verified Google token.
+const CUSTOMER_EMAIL_SENDER_DOMAIN = "camobility.com";
+const CUSTOMER_EMAIL_FALLBACK_FROM = "dominic@camobility.com";
+
+function customerEmailFromNote() {
+  const email = (state.userEmail || "").toLowerCase();
+  if (email.endsWith("@" + CUSTOMER_EMAIL_SENDER_DOMAIN)) return `Sent from your Gmail (${email}), so replies come to you.`;
+  return `Sent from ${CUSTOMER_EMAIL_FALLBACK_FROM}, with replies going to ${email || "you"}.`;
+}
+
 function doneHtml() {
   if (!state.result && state.completedPdfUrl) return alreadyDoneHtml();
   const r = state.result || {};
@@ -3035,6 +3049,7 @@ function doneHtml() {
     r.deal_updated === false && "The serial numbers could not be saved on the deal.",
     r.pdf_link_saved === false && "The link to the signed PDF could not be saved on the deal, so the form won't show this install as completed. Tell the office.",
     r.payment && r.payment.recorded === false && `The check payment could not be recorded in HubSpot${r.payment.message ? ` (${r.payment.message})` : ""}. Tell the office.`,
+    r.email && r.email.sent === false && `The copy could not be emailed to ${r.email.to || "the customer"}${r.email.error ? ` (${r.email.error})` : ""}. Give them the downloaded PDF another way, and tell the office.`,
   ].filter(Boolean);
   const pay = paymentField() ? normalizePayment(state.values[paymentField().key]) : null;
   const unpaidLink = pay && paymentMethod(pay.method)?.online && pay.link && !pay.link.paid ? pay.link : null;
@@ -3044,6 +3059,7 @@ function doneHtml() {
       <p class="login-card__subtitle">The signed PDF downloaded to this device${dryRun ? "." : problems.length ? ", but not everything saved to HubSpot." : " and was saved to HubSpot."}</p>
       ${problems.length ? `<div class="forms-notice forms-notice--warn"><ul class="review__files">${problems.map((m) => `<li>${escapeHtml(m)}</li>`).join("")}</ul></div>` : ""}
       ${!dryRun && r.email_held ? `<p class="muted-text">Emailing the customer isn't turned on yet, so no email was sent. Give them the downloaded PDF another way.</p>` : ""}
+      ${!dryRun && r.email && r.email.sent ? `<p class="muted-text">Emailed a copy to ${escapeHtml(r.email.to || "the customer")}${r.email.from ? ` from ${escapeHtml(r.email.from)}` : ""}.</p>` : ""}
       ${!dryRun && r.payment && r.payment.recorded ? `<p class="muted-text">${escapeHtml(r.payment.message || "The check payment was recorded on the deal.")}</p>` : ""}
       ${unpaidLink ? `
         <div class="payment__link">

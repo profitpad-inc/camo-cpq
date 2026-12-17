@@ -437,6 +437,8 @@ async function authenticateWithDevBypass(password) {
     applyActivePricebook();
     state.authed = true;
     state.devBypass = true;
+    // Kept for n8n calls that check the same dev password (send quote email).
+    state.devPassword = password;
     state.userEmail = "chris.becher@profitpad.com";
     state.userName = "Local dev";
     resolveInitialStep();
@@ -910,6 +912,7 @@ const state = {
   // true when the local dev auth bypass (see "local dev auth bypass" above)
   // signed us in instead of Google; never true in production.
   devBypass: false,
+  devPassword: null,
   // set once authed, from the Google ID token's own claims; display only.
   userEmail: null,
   userName: null,
@@ -1949,7 +1952,20 @@ async function handlePushToHubspot() {
 
 // --- send quote email ---
 const SEND_QUOTE_EMAIL_URL = "https://n8n.californiamobility.com/webhook/camo-cpq/send-quote-email";
-const QUOTE_EMAIL_FROM = "chris.becher@profitpad.com";
+// The email goes out through Gmail as the signed-in rep (n8n's "camo gmail
+// send" workflow, a service account with domain-wide delegation on the
+// camobility.com Workspace). Anyone outside that Workspace can't be
+// impersonated, so n8n sends as QUOTE_EMAIL_FALLBACK_FROM with Reply-To set
+// to them. This mirrors n8n's rule for the preview only; n8n decides the
+// sender from the verified Google token, never from this.
+const QUOTE_EMAIL_SENDER_DOMAIN = "camobility.com";
+const QUOTE_EMAIL_FALLBACK_FROM = "dominic@camobility.com";
+
+function quoteEmailFrom() {
+  const email = (state.userEmail || "").toLowerCase();
+  if (email.endsWith("@" + QUOTE_EMAIL_SENDER_DOMAIN)) return { from: email, replyTo: null };
+  return { from: QUOTE_EMAIL_FALLBACK_FROM, replyTo: email || null };
+}
 
 function buildQuoteEmailBodyHtml() {
   const note = state.quoteEmailNote.trim();
@@ -2050,9 +2066,20 @@ async function handleSendQuoteEmail() {
   state.quoteEmailError = null;
   renderQuoteEmailModal();
   try {
-    const res = await fetch(SEND_QUOTE_EMAIL_URL, {
+    // n8n sends as whoever this token says is signed in, so it has to be
+    // the real, verified token (or the dev password on a local dev host).
+    const headers = { "Content-Type": "application/json" };
+    let url = SEND_QUOTE_EMAIL_URL;
+    if (state.devBypass && state.devPassword) {
+      url += `?p=${encodeURIComponent(state.devPassword)}`;
+    } else {
+      const idToken = googleSession.load()?.idToken;
+      if (!idToken) throw new Error("Your Google sign-in has expired. Sign in again, then send the quote.");
+      headers.Authorization = `Bearer ${idToken}`;
+    }
+    const res = await fetch(url, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers,
       body: JSON.stringify({
         hs_deal_id: state.selectedDeal ? state.selectedDeal.hs_object_id : null,
         quote_link: state.quoteLink,
@@ -2062,8 +2089,15 @@ async function handleSendQuoteEmail() {
         body_html: buildQuoteEmailBodyHtml(),
       }),
     });
+    if (res.status === 401 || res.status === 403) {
+      throw new Error("Your Google sign-in has expired or isn't allowed to send email. Sign in again, then send the quote.");
+    }
     if (!res.ok) {
       throw new Error("Could not send the quote email. Please try again.");
+    }
+    const data = await res.json().catch(() => ({}));
+    if (data.email_sent === false) {
+      throw new Error(data.error || "Could not send the quote email. Please try again.");
     }
     state.quoteEmailSent = true;
     state.quoteEmailChips = allEmails;
@@ -3145,8 +3179,16 @@ function quoteEmailFormContentHtml() {
     <div class="email-preview">
       <div class="email-preview__row">
         <span class="email-preview__label">From</span>
-        <span class="email-preview__value">${escapeHtml(QUOTE_EMAIL_FROM)}</span>
+        <span class="email-preview__value">${escapeHtml(quoteEmailFrom().from)}</span>
       </div>
+      ${
+        quoteEmailFrom().replyTo
+          ? `<div class="email-preview__row">
+        <span class="email-preview__label">Reply-To</span>
+        <span class="email-preview__value">${escapeHtml(quoteEmailFrom().replyTo)}</span>
+      </div>`
+          : ""
+      }
       <div class="email-preview__row">
         <span class="email-preview__label">To</span>
         <span class="email-preview__value">${toPreview}</span>
